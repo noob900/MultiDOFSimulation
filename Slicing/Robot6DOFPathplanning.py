@@ -1,24 +1,20 @@
 from __future__ import annotations
-import argparse
-import queue
-import time
-import types
+
+import os
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import plotly.graph_objects as go
+import plotly.io as pio
+import pyvista as pv
 import roboticstoolbox as rtb
-import spatialgeometry as sg
-import swift
+import trimesh
 from spatialmath import SE3
 
+
 SCRIPT_DIR = Path(__file__).resolve().parent
-
-# WCS is the fixed world coordinate system. For now this file only verifies that
-# the robot and simulation libraries can be loaded relative to this origin.
-WCS_XYZ_MM = (0.0, 0.0, 0.0)
-WCS_ABC_DEG = (0.0, 0.0, 0.0)
-ROBOT_HOME_Q_DEG = (0.0, -90.0, 90.0, 0.0, 0.0, 0.0)
-
 ROBOT_URDF = (
     SCRIPT_DIR
     / "robot_models"
@@ -27,211 +23,1027 @@ ROBOT_URDF = (
     / "urdf"
     / "kr10r1100sixx_pybullet.urdf"
 )
+HTML_OUTPUT = SCRIPT_DIR / "Robot6DOFPathplanning.html"
+WORKOBJECT_STL = SCRIPT_DIR / "Ramp.stl"
 
-def load_robot(urdf_path: Path):
-    if not urdf_path.exists():
-        raise FileNotFoundError(f"Robot URDF was not found: {urdf_path}")
-    return rtb.ERobot.URDF(str(urdf_path))
+WCS_XYZ_MM = (0.0, 0.0, 0.0)
+WCS_ABC_DEG = (0.0, 0.0, 0.0)
+ROBOT_HOME_Q_DEG = (0.0, -90.0, 90.0, 0.0, 0.0, 0.0)
+ROBOT_TARGET_Q_DEG = (35.0, -65.0, 70.0, 25.0, 45.0, -30.0)
+
+MESH_REDUCTION = 0.82
+ANIMATION_FRAMES = 40
+ANIMATION_FRAME_MS = 70
+MM_PER_METER = 1000.0
+METER_PER_MM = 0.001
+STL_UNITS_TO_MM = 1.0
+WORKOBJECT_POSITION_MM = np.array([620.0, 0.0, 180.0], dtype=float)
+SURFACE_NORMAL_ANGLE_DEG = 20.0
+SURFACE_LINE_SPACING_MM = 25.0
+SURFACE_POINT_SPACING_MM = 25.0
+END_EFFECTOR_LINK = "flange"
+FLANGE_ABC_FROM_URDF_DEG = (0.0, 90.0, 0.0)
+TCP_OFFSET_FROM_FLANGE_MM = np.array([0, 0.0, 100], dtype=float)
+TCP_ABC_FROM_FLANGE_DEG = (0.0, 0.0, 0.0)
+TCP_ABC_FROM_PATH_DEG = (0.0, 180.0, 0.0)
+TOOL_STANDOFF_MM = 100.0
+MAX_IK_FRAMES = 35
+WCS_FRAME_LENGTH_MM = 220.0
+ROBOT_FRAME_LENGTH_MM = 70.0
+FLANGE_FRAME_LENGTH_MM = 45
+TCP_FRAME_LENGTH_MM = 45.0
+PATH_FRAME_LENGTH_MM = 35.0
+PATH_FRAME_DISPLAY_STEP = 1
+IK_FRONT_J1_LIMIT_DEG = 100.0
+IK_BASE_SIDE_PENALTY = 20.0
+IK_CONTINUITY_PENALTY = 0.03
+IK_HOME_POSTURE_PENALTY = 0.005
+IK_RECOVERY_ERROR_MM = 20.0
+IK_RECOVERY_SEEDS_DEG = (
+    (0.0, -30.0, 120.0, 0.0, 170.0, 0.0),
+    (0.0, 60.0, -60.0, 0.0, -90.0, 0.0),
+    (0.0, 90.0, 90.0, 0.0, 0.0, 0.0),
+    (0.0, 90.0, -120.0, 0.0, -60.0, 0.0),
+)
 
 
-class LightweightRobot:
-    def __init__(self, env, robot, home_q_deg=ROBOT_HOME_Q_DEG):
-        self.env = env
-        self.robot = robot
+@dataclass
+class SurfaceSelection:
+    seed_face_index: int
+    face_indices: np.ndarray
+
+
+class RobotModel:
+    def __init__(self, urdf_path: Path, home_q_deg, target_q_deg):
+        self.urdf_path = urdf_path
         self.home_q_deg = tuple(home_q_deg)
-        self.joint_spheres = []
-        self.link_cylinders = []
-        self.end_frame = None
-        self.q = self.home_q()
+        self.target_q_deg = tuple(target_q_deg)
+        self.robot = self.load_robot()
+        self.home_q = self.joint_values(self.home_q_deg)
+        self.target_q = self.joint_values(self.target_q_deg)
+        self.flange_from_urdf_mm = self.make_flange_from_urdf_mm()
+        self.tcp_from_flange_mm = self.make_tcp_from_flange_mm()
 
-    def home_q(self):
-        if len(self.home_q_deg) == self.robot.n:
-            return np.radians(np.asarray(self.home_q_deg, dtype=float))
+    def load_robot(self):
+        if not self.urdf_path.exists():
+            raise FileNotFoundError(f"Robot URDF was not found: {self.urdf_path}")
+        return rtb.ERobot.URDF(str(self.urdf_path))
+
+    def joint_values(self, joint_deg) -> np.ndarray:
+        if len(joint_deg) == self.robot.n:
+            return np.radians(np.asarray(joint_deg, dtype=float))
         return np.zeros(self.robot.n)
 
-    def link_points(self, q):
-        points = []
+    def wrapped_joints(self, q: np.ndarray) -> np.ndarray:
+        return (np.asarray(q, dtype=float) + np.pi) % (2.0 * np.pi) - np.pi
+
+    def fk(self, q: np.ndarray, link_name: str) -> np.ndarray:
+        return self.robot.fkine(q, end=link_name).A
+
+    def fk_mm(self, q: np.ndarray, link_name: str) -> np.ndarray:
+        return self.frame_m_to_mm(self.fk(q, link_name))
+
+    def urdf_flange_frame_mm(self, q: np.ndarray) -> np.ndarray:
+        return self.fk_mm(q, END_EFFECTOR_LINK)
+
+    def flange_frame_mm(self, q: np.ndarray) -> np.ndarray:
+        return self.urdf_flange_frame_mm(q) @ self.flange_from_urdf_mm
+
+    def tcp_frame_mm(self, q: np.ndarray) -> np.ndarray:
+        return self.flange_frame_mm(q) @ self.tcp_from_flange_mm
+
+    def display_frame_mm(self, q: np.ndarray, link_name: str) -> np.ndarray:
+        if link_name.lower() == END_EFFECTOR_LINK.lower():
+            return self.flange_frame_mm(q)
+        return self.fk_mm(q, link_name)
+
+    def make_flange_from_urdf_mm(self) -> np.ndarray:
+        frame = np.eye(4)
+        frame[:3, :3] = self.abc_rotation_matrix(FLANGE_ABC_FROM_URDF_DEG)
+        return frame
+
+    def make_tcp_from_flange_mm(self) -> np.ndarray:
+        frame = np.eye(4)
+        frame[:3, :3] = self.abc_rotation_matrix(TCP_ABC_FROM_FLANGE_DEG)
+        frame[:3, 3] = TCP_OFFSET_FROM_FLANGE_MM
+        return frame
+
+    def frame_m_to_mm(self, frame_m: np.ndarray) -> np.ndarray:
+        frame_mm = np.asarray(frame_m, dtype=float).copy()
+        frame_mm[:3, 3] *= MM_PER_METER
+        return frame_mm
+
+    def frame_mm_to_m(self, frame_mm: np.ndarray) -> np.ndarray:
+        frame_m = np.asarray(frame_mm, dtype=float).copy()
+        frame_m[:3, 3] *= METER_PER_MM
+        return frame_m
+
+    def abc_rotation_matrix(self, abc_deg) -> np.ndarray:
+        a, b, c = np.radians(np.asarray(abc_deg, dtype=float))
+        return self.rotation_z(a) @ self.rotation_y(b) @ self.rotation_x(c)
+
+    def rotation_x(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[1.0, 0.0, 0.0], [0.0, cosine, -sine], [0.0, sine, cosine]], dtype=float)
+
+    def rotation_y(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]], dtype=float)
+
+    def rotation_z(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+
+    def visual_links(self):
+        root = ET.parse(self.urdf_path).getroot()
+        for link in root.findall("link"):
+            link_name = link.attrib.get("name", "")
+            visual = link.find("visual")
+            if visual is None:
+                continue
+
+            mesh_element = visual.find("geometry/mesh")
+            if mesh_element is None:
+                continue
+
+            color = self.visual_color(visual)
+            mesh_path = self.urdf_path.parent / mesh_element.attrib["filename"]
+            yield link_name, mesh_path.resolve(), color
+
+    def visual_color(self, visual) -> list[float]:
+        material_color = visual.find("material/color")
+        if material_color is None:
+            return [1.0, 0.48, 0.0, 1.0]
+        rgba = material_color.attrib.get("rgba")
+        if not rgba:
+            return [1.0, 0.48, 0.0, 1.0]
+        return [float(value) for value in rgba.split()]
+
+    def frame_links(self) -> list[tuple[str, float]]:
+        links = []
         for link in self.robot.links:
+            if link.name.lower() == "tool0":
+                continue
             try:
-                point = self.robot.fkine(q, end=link.name).t
+                self.fk(self.home_q, link.name)
             except (ValueError, TypeError):
                 continue
-            if points and np.linalg.norm(point - points[-1]) < 1e-5:
-                continue
-            points.append(point)
-        return points
+            length = FLANGE_FRAME_LENGTH_MM if link.name.lower() == "flange" else ROBOT_FRAME_LENGTH_MM
+            links.append((link.name, length))
+        return links
 
-    def frame_from_z_axis(self, start, end):
-        start = np.asarray(start, dtype=float)
-        end = np.asarray(end, dtype=float)
-        z_axis = end - start
-        length = np.linalg.norm(z_axis)
-        if length < 1e-9:
-            return SE3(start)
+    def trajectory(self, steps: int) -> list[np.ndarray]:
+        blend = np.linspace(0.0, 1.0, steps)
+        blend = blend * blend * (3.0 - 2.0 * blend)
+        return [self.home_q * (1.0 - value) + self.target_q * value for value in blend]
 
-        z_axis /= length
-        reference = np.array([0.0, 0.0, 1.0])
-        if abs(float(np.dot(reference, z_axis))) > 0.95:
-            reference = np.array([1.0, 0.0, 0.0])
-        x_axis = np.cross(reference, z_axis)
-        x_axis /= np.linalg.norm(x_axis)
-        y_axis = np.cross(z_axis, x_axis)
-        rotation = np.column_stack((x_axis, y_axis, z_axis))
-        midpoint = (start + end) * 0.5
-        return SE3.Rt(rotation, midpoint)
+    def solve_ik_path(self, target_frames_mm: list[np.ndarray]) -> list[np.ndarray]:
+        q_values = []
+        seed = self.home_q.copy()
+        for index, tcp_target_frame_mm in enumerate(target_frames_mm):
+            flange_target_frame_mm = tcp_target_frame_mm @ np.linalg.inv(self.tcp_from_flange_mm)
+            urdf_flange_target_frame_mm = flange_target_frame_mm @ np.linalg.inv(self.flange_from_urdf_mm)
+            urdf_flange_target_frame_m = self.frame_mm_to_m(urdf_flange_target_frame_mm)
+            q, position_error_m, rotation_error = self.solve_ik(urdf_flange_target_frame_m, seed)
+            position_error_mm = position_error_m * MM_PER_METER
+            if position_error_mm > 50.0:
+                print(
+                    f"Warning: IK frame {index} position error is {position_error_mm:.1f} mm; "
+                    f"rotation error {rotation_error:.2f} deg."
+                )
+            q_values.append(q)
+            seed = q
+        return q_values
 
-    def add_to_scene(self) -> None:
-        self.set_joints(self.q)
-        points = self.link_points(self.q)
-        if not points:
-            return
+    def solve_ik(self, target_frame: np.ndarray, seed: np.ndarray) -> tuple[np.ndarray, float, float]:
+        best_q = seed.copy()
+        best_position_error = float("inf")
+        best_rotation_error = float("inf")
+        front_seed = np.asarray(seed, dtype=float).copy()
+        front_seed[0] = 0.0
+        seed_candidates = [seed, front_seed, self.home_q, np.zeros(self.robot.n)]
+        for candidate in seed_candidates:
+            q, position_error, rotation_error, score = self.solve_ik_candidate(target_frame, seed, candidate)
+            if score < self.ik_score(best_q, seed, best_position_error, best_rotation_error):
+                best_q = q
+                best_position_error = position_error
+                best_rotation_error = rotation_error
 
-        for index, point in enumerate(points):
-            radius = 0.035 if index in (0, len(points) - 1) else 0.022
-            color = [0.05, 0.05, 0.05, 1.0] if index == 0 else [1.0, 0.52, 0.0, 1.0]
-            sphere = sg.Sphere(radius, pose=SE3(point), color=color)
-            self.env.add(sphere, readonly=True)
-            self.joint_spheres.append(sphere)
+        if best_position_error * MM_PER_METER > IK_RECOVERY_ERROR_MM:
+            for candidate_deg in IK_RECOVERY_SEEDS_DEG:
+                candidate = self.joint_values(candidate_deg)
+                q, position_error, rotation_error, score = self.solve_ik_candidate(target_frame, seed, candidate)
+                if score < self.ik_score(best_q, seed, best_position_error, best_rotation_error):
+                    best_q = q
+                    best_position_error = position_error
+                    best_rotation_error = rotation_error
+        return best_q, best_position_error, best_rotation_error
 
-        for start_index, end_index in zip(range(len(points) - 1), range(1, len(points))):
-            start = points[start_index]
-            end = points[end_index]
-            length = float(np.linalg.norm(end - start))
-            if length < 1e-4:
-                continue
-            cylinder = sg.Cylinder(
-                radius=0.015,
-                length=length,
-                pose=self.frame_from_z_axis(start, end),
-                color=[1.0, 0.45, 0.0, 1.0],
-            )
-            self.env.add(cylinder, readonly=True)
-            self.link_cylinders.append((cylinder, start_index, end_index))
+    def solve_ik_candidate(
+        self, target_frame: np.ndarray, seed: np.ndarray, candidate: np.ndarray
+    ) -> tuple[np.ndarray, float, float, float]:
+        solution = self.robot.ikine_LM(
+            SE3(target_frame),
+            end=END_EFFECTOR_LINK,
+            q0=candidate,
+            ilimit=150,
+            slimit=50,
+            tol=1e-6,
+            joint_limits=True,
+            method="sugihara",
+        )
+        q = self.wrapped_joints(solution.q)
+        actual = self.robot.fkine(q, end=END_EFFECTOR_LINK).A
+        position_error = float(np.linalg.norm(actual[:3, 3] - target_frame[:3, 3]))
+        rotation_error = self.rotation_error_deg(actual[:3, :3], target_frame[:3, :3])
+        score = self.ik_score(q, seed, position_error, rotation_error)
+        return q, position_error, rotation_error, score
 
-        self.end_frame = sg.Axes(0.16, pose=SE3(points[-1]))
-        self.env.add(self.end_frame, readonly=True)
-
-    def set_joints(self, q) -> None:
-        self.q = np.asarray(q, dtype=float)
-        self.robot.q = self.q
-
-        points = self.link_points(self.q)
-        for sphere, point in zip(self.joint_spheres, points):
-            sphere.T = SE3(point).A
-
-        for cylinder, start_index, end_index in self.link_cylinders:
-            start = points[start_index]
-            end = points[end_index]
-            cylinder.T = self.frame_from_z_axis(start, end).A
-
-        if self.end_frame is not None and points:
-            self.end_frame.T = SE3(points[-1]).A
-
-
-class SwiftScene:
-    def __init__(self, *, browser: str | None = None, rate: int = 30):
-        self.browser = browser
-        self.rate = rate
-        self.env = swift.Swift()
-
-    def launch(self) -> None:
-        self.env.launch(realtime=True, headless=False, rate=self.rate, browser=self.browser)
-        self.drain_handshakes()
-        self.install_response_filter()
-
-    def build(self, *, show_robot: bool = True) -> None:
-        self.launch()
-        self.add_wcs()
-        self.add_floor()
-
-        if show_robot:
-            lightweight_robot = LightweightRobot(self.env, load_robot(ROBOT_URDF))
-            lightweight_robot.add_to_scene()
-
-        self.set_default_camera()
-        self.step()
-        self.hold()
-
-    def add_wcs(self) -> None:
-        self.env.add(sg.Axes(0.35, pose=SE3()), readonly=True)
-
-    def add_floor(self) -> None:
-        self.env.add(
-            sg.Cuboid(
-                [1.6, 1.2, 0.015],
-                pose=SE3(0.45, 0.0, -0.015),
-                color=[0.72, 0.72, 0.72, 1.0],
-            ),
-            readonly=True,
+    def ik_score(self, q: np.ndarray, seed: np.ndarray, position_error_m: float, rotation_error_deg: float) -> float:
+        if not np.isfinite(position_error_m) or not np.isfinite(rotation_error_deg):
+            return float("inf")
+        q_deg = np.degrees(self.wrapped_joints(q))
+        seed_delta_deg = np.degrees(self.wrapped_joints(q - seed))
+        home_delta_deg = np.degrees(self.wrapped_joints(q - self.home_q))
+        base_overtravel = max(0.0, abs(float(q_deg[0])) - IK_FRONT_J1_LIMIT_DEG)
+        return (
+            position_error_m * MM_PER_METER
+            + rotation_error_deg
+            + base_overtravel * IK_BASE_SIDE_PENALTY
+            + float(np.linalg.norm(seed_delta_deg)) * IK_CONTINUITY_PENALTY
+            + float(np.linalg.norm(home_delta_deg)) * IK_HOME_POSTURE_PENALTY
         )
 
-    def set_default_camera(self) -> None:
-        self.env.set_camera_pose([1.8, -1.6, 1.1], [0.45, 0.0, 0.35])
+    def rotation_error_deg(self, actual: np.ndarray, target: np.ndarray) -> float:
+        delta = actual.T @ target
+        value = (np.trace(delta) - 1.0) * 0.5
+        return float(np.degrees(np.arccos(np.clip(value, -1.0, 1.0))))
 
-    def step(self, dt: float = 0.05) -> None:
-        self.env.step(dt)
 
-    def hold(self) -> None:
-        print("\nSwift visual environment is open.")
-        print("WCS is the large XYZ axis at 0,0,0. Press Ctrl+C in this terminal to close it.")
-        while True:
-            time.sleep(1.0)
+class WorkObjectModel:
+    def __init__(self, stl_path: Path, scale: float = STL_UNITS_TO_MM, position: np.ndarray = WORKOBJECT_POSITION_MM):
+        self.stl_path = stl_path
+        self.scale = float(scale)
+        self.position = np.asarray(position, dtype=float)
+        self.mesh = self.load_mesh()
 
-    def drain_handshakes(self) -> None:
-        while True:
-            try:
-                message = self.env.inq.get_nowait()
-            except queue.Empty:
-                return
-            if message != "Connected":
-                self.env.inq.put(message)
-                return
+    def load_mesh(self) -> trimesh.Trimesh:
+        if not self.stl_path.exists():
+            raise FileNotFoundError(f"Workobject STL was not found: {self.stl_path}")
+        mesh = trimesh.load(self.stl_path, force="mesh")
+        if mesh.is_empty:
+            raise ValueError(f"Workobject STL is empty: {self.stl_path}")
+        mesh.apply_translation(-mesh.centroid)
+        mesh.apply_scale(self.scale)
+        mesh.apply_translation(self.position)
+        return mesh
 
-    def install_response_filter(self) -> None:
-        def filtered_send_socket(env, code, data=None, expected=True):
-            env.outq.put([expected, [code, data]])
-            if not expected:
-                return "0"
-            while True:
-                response = env.inq.get()
-                if response == "Connected":
+    def pyvista_mesh(self, face_indices: np.ndarray | None = None) -> pv.PolyData:
+        faces = self.mesh.faces if face_indices is None else self.mesh.faces[np.asarray(face_indices, dtype=int)]
+        pyvista_faces = np.hstack((np.full((len(faces), 1), 3), faces))
+        return pv.PolyData(self.mesh.vertices, pyvista_faces)
+
+
+class SurfaceSelector:
+    def __init__(self, workobject: WorkObjectModel, normal_angle_deg: float = SURFACE_NORMAL_ANGLE_DEG):
+        self.workobject = workobject
+        self.normal_angle_deg = float(normal_angle_deg)
+        self.selection: SurfaceSelection | None = None
+        self.plotter: pv.Plotter | None = None
+
+    def select(self) -> SurfaceSelection:
+        self.plotter = pv.Plotter(title="Select STL Surface")
+        self.add_base_mesh()
+        self.add_help_text()
+        self.add_done_button()
+        self.plotter.enable_surface_point_picking(
+            callback=self.on_pick,
+            picker="cell",
+            use_picker=True,
+            left_clicking=True,
+            show_point=True,
+            point_size=14,
+            color="red",
+            show_message=False,
+        )
+        self.plotter.add_key_event("d", self.finish)
+        self.plotter.add_key_event("Return", self.finish)
+        self.plotter.show(auto_close=False)
+        self.plotter.close()
+        if self.selection is None:
+            raise RuntimeError("No STL surface was selected.")
+        return self.selection
+
+    def add_base_mesh(self) -> None:
+        self.plotter.add_mesh(
+            self.workobject.pyvista_mesh(),
+            color="lightgray",
+            show_edges=True,
+            edge_color="gray",
+            opacity=0.86,
+            name="workobject",
+        )
+
+    def add_help_text(self) -> None:
+        self.plotter.add_text(
+            "Click one face on the STL surface.\n"
+            "Connected faces with similar normals are highlighted.\n"
+            "Press d / Enter or click Done when correct.",
+            position="upper_left",
+            font_size=10,
+            color="black",
+            name="help",
+        )
+
+    def add_done_button(self) -> None:
+        self.plotter.add_checkbox_button_widget(
+            self.finish_from_button,
+            value=False,
+            position=(10, 10),
+            size=24,
+            color_on="lime",
+            color_off="gray",
+            background_color="black",
+        )
+        self.plotter.add_text("Done", position=(42, 12), font_size=9, color="black", name="done_label")
+
+    def finish_from_button(self, _state: bool = False) -> None:
+        self.finish()
+
+    def finish(self) -> None:
+        if self.selection is None:
+            self.plotter.add_text(
+                "Select a surface first.",
+                position="lower_left",
+                font_size=10,
+                color="black",
+                name="result",
+            )
+            self.plotter.render()
+            return
+        self.plotter.close()
+
+    def on_pick(self, _point, picker) -> None:
+        face_index = int(picker.GetCellId())
+        if face_index < 0:
+            return
+        face_indices = self.connected_surface_faces(face_index)
+        self.selection = SurfaceSelection(face_index, face_indices)
+        self.show_selected_surface()
+
+    def show_selected_surface(self) -> None:
+        self.plotter.add_mesh(
+            self.workobject.pyvista_mesh(self.selection.face_indices),
+            color="orange",
+            show_edges=True,
+            edge_color="black",
+            opacity=0.72,
+            name="selected_surface",
+            pickable=False,
+        )
+        self.plotter.add_text(
+            f"Selected face {self.selection.seed_face_index}; patch faces: {len(self.selection.face_indices)}.",
+            position="lower_left",
+            font_size=10,
+            color="black",
+            name="result",
+        )
+        self.plotter.render()
+
+    def connected_surface_faces(self, seed_face_index: int) -> np.ndarray:
+        mesh = self.workobject.mesh
+        face_normals = np.asarray(mesh.face_normals, dtype=float)
+        seed_normal = self.normalize(face_normals[seed_face_index])
+        min_dot = np.cos(np.radians(self.normal_angle_deg))
+        adjacency = {index: [] for index in range(len(mesh.faces))}
+        for face_a, face_b in mesh.face_adjacency:
+            adjacency[int(face_a)].append(int(face_b))
+            adjacency[int(face_b)].append(int(face_a))
+
+        selected = set()
+        queue = [int(seed_face_index)]
+        while queue:
+            face_index = queue.pop()
+            if face_index in selected:
+                continue
+            normal = self.normalize(face_normals[face_index])
+            if float(np.dot(normal, seed_normal)) < min_dot:
+                continue
+            selected.add(face_index)
+            queue.extend(adjacency[face_index])
+        return np.array(sorted(selected), dtype=int)
+
+    def normalize(self, vector: np.ndarray) -> np.ndarray:
+        length = float(np.linalg.norm(vector))
+        if length < 1e-12:
+            return np.array([0.0, 0.0, 1.0], dtype=float)
+        return np.asarray(vector, dtype=float) / length
+
+
+class SurfacePath:
+    def __init__(
+        self,
+        workobject: WorkObjectModel,
+        selection: SurfaceSelection,
+        line_spacing: float = SURFACE_LINE_SPACING_MM,
+        point_spacing: float = SURFACE_POINT_SPACING_MM,
+    ):
+        self.workobject = workobject
+        self.selection = selection
+        self.line_spacing = float(line_spacing)
+        self.point_spacing = float(point_spacing)
+        self.points: np.ndarray = np.empty((0, 3), dtype=float)
+        self.frames: list[np.ndarray] = []
+        self.normal = np.array([0.0, 0.0, 1.0], dtype=float)
+        self.generate()
+
+    def generate(self) -> None:
+        mesh = self.workobject.mesh
+        face_indices = np.asarray(self.selection.face_indices, dtype=int)
+        triangles = np.asarray(mesh.triangles[face_indices], dtype=float)
+        face_normals = np.asarray(mesh.face_normals[face_indices], dtype=float)
+        face_areas = np.asarray(mesh.area_faces[face_indices], dtype=float)
+        self.normal = self.normalize(np.sum(face_normals * face_areas[:, None], axis=0))
+
+        origin = np.mean(triangles.reshape(-1, 3), axis=0)
+        u_axis = self.fallback_tangent(self.normal)
+        v_axis = self.normalize(np.cross(self.normal, u_axis))
+        uv_points = self.project_points(triangles.reshape(-1, 3), origin, u_axis, v_axis)
+        uv_min = uv_points.min(axis=0)
+        uv_max = uv_points.max(axis=0)
+        path_points = self.scanline_points(triangles, origin, u_axis, v_axis, uv_min, uv_max)
+        self.points = np.asarray(path_points, dtype=float)
+        self.frames = self.make_frames()
+
+    def sampled_frames(self, max_count: int) -> list[np.ndarray]:
+        if len(self.frames) <= max_count:
+            return self.frames
+        indices = np.linspace(0, len(self.frames) - 1, max_count).astype(int)
+        return [self.frames[int(index)] for index in indices]
+
+    def target_frames(self, max_count: int = MAX_IK_FRAMES, standoff: float = TOOL_STANDOFF_MM) -> list[np.ndarray]:
+        frames = []
+        tcp_from_path = self.abc_rotation_matrix(TCP_ABC_FROM_PATH_DEG)
+        for frame in self.sampled_frames(max_count):
+            target = frame.copy()
+            target[:3, 3] = target[:3, 3] + target[:3, 2] * standoff
+            target[:3, :3] = target[:3, :3] @ tcp_from_path
+            frames.append(target)
+        return frames
+
+    def scanline_points(self, triangles, origin, u_axis, v_axis, uv_min, uv_max) -> list[np.ndarray]:
+        path_points = []
+        v_values = np.arange(uv_min[1], uv_max[1] + self.line_spacing * 0.5, self.line_spacing)
+        for line_index, v_value in enumerate(v_values):
+            segments = self.scanline_segments(triangles, origin, u_axis, v_axis, v_value)
+            if line_index % 2:
+                segments = list(reversed(segments))
+            for segment in segments:
+                path_points.extend(self.sample_segment(segment, reverse=bool(line_index % 2)))
+        return path_points
+
+    def scanline_segments(self, triangles, origin, u_axis, v_axis, v_value) -> list[tuple[np.ndarray, np.ndarray]]:
+        segments = []
+        for triangle in triangles:
+            tri_uv = self.project_points(triangle, origin, u_axis, v_axis)
+            intersections = []
+            for edge_index in range(3):
+                next_index = (edge_index + 1) % 3
+                uv_a = tri_uv[edge_index]
+                uv_b = tri_uv[next_index]
+                d_a = uv_a[1] - v_value
+                d_b = uv_b[1] - v_value
+                if abs(d_a) < 1e-9 and abs(d_b) < 1e-9:
                     continue
-                return response
+                if d_a * d_b > 0.0:
+                    continue
+                denominator = d_a - d_b
+                if abs(denominator) < 1e-12:
+                    continue
+                amount = d_a / denominator
+                if -1e-9 <= amount <= 1.0 + 1e-9:
+                    point = triangle[edge_index] + (triangle[next_index] - triangle[edge_index]) * amount
+                    intersections.append(point)
+            if len(intersections) >= 2:
+                points = sorted(intersections[:2], key=lambda point: float((point - origin) @ u_axis))
+                segments.append((points[0], points[1]))
+        segments.sort(key=lambda segment: float(((segment[0] + segment[1]) * 0.5 - origin) @ u_axis))
+        return segments
 
-        self.env._send_socket = types.MethodType(filtered_send_socket, self.env)
+    def sample_segment(self, segment: tuple[np.ndarray, np.ndarray], reverse: bool) -> list[np.ndarray]:
+        start, end = segment
+        length = float(np.linalg.norm(end - start))
+        sample_count = max(2, int(np.ceil(length / max(self.point_spacing, 1e-9))) + 1)
+        values = np.linspace(0.0, 1.0, sample_count)
+        if reverse:
+            values = values[::-1]
+        return [start * (1.0 - value) + end * value for value in values]
+
+    def make_frames(self) -> list[np.ndarray]:
+        frames = []
+        if len(self.points) == 0:
+            return frames
+        for index, point in enumerate(self.points):
+            tangent = self.point_tangent(index)
+            frames.append(self.frame_from_axes(point, tangent, self.normal))
+        return frames
+
+    def point_tangent(self, index: int) -> np.ndarray:
+        if len(self.points) == 1:
+            return self.fallback_tangent(self.normal)
+        if index == 0:
+            tangent = self.points[1] - self.points[0]
+        elif index == len(self.points) - 1:
+            tangent = self.points[-1] - self.points[-2]
+        else:
+            tangent = self.points[index + 1] - self.points[index - 1]
+        return self.normalize(tangent)
+
+    def frame_from_axes(self, origin: np.ndarray, x_axis: np.ndarray, z_axis: np.ndarray) -> np.ndarray:
+        x_axis = self.normalize(x_axis - z_axis * float(np.dot(x_axis, z_axis)))
+        y_axis = self.normalize(np.cross(z_axis, x_axis))
+        x_axis = self.normalize(np.cross(y_axis, z_axis))
+        frame = np.eye(4)
+        frame[:3, 0] = x_axis
+        frame[:3, 1] = y_axis
+        frame[:3, 2] = z_axis
+        frame[:3, 3] = origin
+        return frame
+
+    def project_points(self, points: np.ndarray, origin: np.ndarray, u_axis: np.ndarray, v_axis: np.ndarray) -> np.ndarray:
+        relative = points - origin
+        return np.column_stack((relative @ u_axis, relative @ v_axis))
+
+    def fallback_tangent(self, normal: np.ndarray) -> np.ndarray:
+        reference = np.array([1.0, 0.0, 0.0], dtype=float)
+        if abs(float(np.dot(reference, normal))) > 0.9:
+            reference = np.array([0.0, 1.0, 0.0], dtype=float)
+        return self.normalize(reference - normal * float(np.dot(reference, normal)))
+
+    def normalize(self, vector: np.ndarray) -> np.ndarray:
+        length = float(np.linalg.norm(vector))
+        if length < 1e-12:
+            return np.array([1.0, 0.0, 0.0], dtype=float)
+        return np.asarray(vector, dtype=float) / length
+
+    def abc_rotation_matrix(self, abc_deg) -> np.ndarray:
+        a, b, c = np.radians(np.asarray(abc_deg, dtype=float))
+        return self.rotation_z(a) @ self.rotation_y(b) @ self.rotation_x(c)
+
+    def rotation_x(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[1.0, 0.0, 0.0], [0.0, cosine, -sine], [0.0, sine, cosine]], dtype=float)
+
+    def rotation_y(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]], dtype=float)
+
+    def rotation_z(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+
+
+class RobotHtmlSimulator:
+    def __init__(
+        self,
+        robot_model: RobotModel,
+        output_path: Path,
+        workobject: WorkObjectModel | None = None,
+        surface_path: SurfacePath | None = None,
+        mesh_reduction: float = MESH_REDUCTION,
+        animation_frames: int = ANIMATION_FRAMES,
+        animation_frame_ms: int = ANIMATION_FRAME_MS,
+    ):
+        self.robot_model = robot_model
+        self.output_path = output_path
+        self.workobject = workobject
+        self.surface_path = surface_path
+        self.mesh_reduction = mesh_reduction
+        self.animation_frame_ms = animation_frame_ms
+        self.target_frames = self.surface_path.target_frames() if self.surface_path is not None else []
+        self.animation_frames = self.path_frame_count(animation_frames)
+        self.meshes: list[tuple[str, pv.PolyData]] = []
+        self.frame_links = self.robot_model.frame_links()
+        self.animated_trace_indices: list[int] = []
+        self.path_trace_indices: list[int] = []
+        self.robot_motion_q = self.robot_model.solve_ik_path(self.target_frames) if self.target_frames else []
+
+    def path_frame_count(self, fallback_count: int) -> int:
+        if self.surface_path is None:
+            return fallback_count
+        return max(1, len(self.target_frames))
+
+    def write(self) -> Path:
+        figure = go.Figure(data=self.initial_traces(), frames=self.animation_data())
+        figure.update_layout(
+            title="KR10 Robot HTML Simulation",
+            scene=dict(
+                xaxis_title="X (mm)",
+                yaxis_title="Y (mm)",
+                zaxis_title="Z (mm)",
+                aspectmode="data",
+                camera=dict(eye=dict(x=1.7, y=-1.5, z=1.0)),
+            ),
+            updatemenus=[self.playback_buttons()],
+            sliders=[self.frame_slider()],
+            margin=dict(l=0, r=0, t=42, b=0),
+            showlegend=False,
+        )
+        pio.write_html(
+            figure,
+            file=self.output_path,
+            include_plotlyjs=True,
+            auto_open=False,
+            post_script=self.click_readout_script(),
+        )
+        return self.output_path
+
+    def open(self) -> None:
+        os.startfile(self.output_path)
+
+    def initial_traces(self) -> list[go.BaseTraceType]:
+        traces: list[go.BaseTraceType] = [self.floor_trace()]
+        traces.extend(self.axis_traces(np.eye(4), WCS_FRAME_LENGTH_MM, "WCS"))
+        self.add_workobject_traces(traces)
+        self.add_robot_mesh_traces(traces)
+        self.add_robot_frame_traces(traces)
+        self.add_path_traces(traces)
+        return traces
+
+    def initial_robot_q(self) -> np.ndarray:
+        if self.robot_motion_q:
+            return self.robot_motion_q[0]
+        return self.robot_model.home_q
+
+    def add_robot_mesh_traces(self, traces: list[go.BaseTraceType]) -> None:
+        for link_name, mesh_path, color in self.robot_model.visual_links():
+            mesh = self.load_mesh(mesh_path)
+            transform = self.robot_model.fk_mm(self.initial_robot_q(), link_name)
+            self.meshes.append((link_name, mesh))
+            traces.append(self.mesh_trace(mesh, transform, color, link_name))
+            self.animated_trace_indices.append(len(traces) - 1)
+
+    def add_robot_frame_traces(self, traces: list[go.BaseTraceType]) -> None:
+        for link_name, length in self.frame_links:
+            transform = self.robot_model.display_frame_mm(self.initial_robot_q(), link_name)
+            traces.extend(self.axis_traces(transform, length, link_name))
+            self.animated_trace_indices.extend([len(traces) - 3, len(traces) - 2, len(traces) - 1])
+
+    def add_workobject_traces(self, traces: list[go.BaseTraceType]) -> None:
+        if self.workobject is None:
+            return
+        traces.append(self.trimesh_trace(self.workobject.mesh, [0.72, 0.72, 0.72, 0.28], "Workobject"))
+        if self.surface_path is not None:
+            faces = self.surface_path.selection.face_indices
+            selected_mesh = self.workobject.mesh.submesh([faces], append=True, repair=False)
+            traces.append(self.trimesh_trace(selected_mesh, [1.0, 0.55, 0.0, 0.82], "Selected surface"))
+
+    def add_path_traces(self, traces: list[go.BaseTraceType]) -> None:
+        if self.surface_path is None or len(self.surface_path.points) == 0:
+            return
+        points = self.surface_path.points
+        traces.append(
+            go.Scatter3d(
+                x=points[:, 0],
+                y=points[:, 1],
+                z=points[:, 2],
+                mode="lines+markers",
+                line=dict(color="cyan", width=5),
+                marker=dict(size=5, color="cyan"),
+                name="Surface path",
+                customdata=self.path_point_customdata(points),
+                hovertemplate=self.pose_hover_template("Path point"),
+            )
+        )
+        self.add_static_path_frame_traces(traces)
+        target_frame = self.target_frames[0] if self.target_frames else self.surface_path.frames[0]
+        tcp_frame = self.robot_model.tcp_frame_mm(self.initial_robot_q()) if self.robot_motion_q else target_frame
+        traces.append(self.path_marker_trace(target_frame))
+        traces.extend(self.axis_traces(tcp_frame, TCP_FRAME_LENGTH_MM, "TCP"))
+        self.path_trace_indices.extend([len(traces) - 4, len(traces) - 3, len(traces) - 2, len(traces) - 1])
+        self.animated_trace_indices.extend(self.path_trace_indices)
+
+    def add_static_path_frame_traces(self, traces: list[go.BaseTraceType]) -> None:
+        for index, frame in enumerate(self.surface_path.frames):
+            if index % max(1, PATH_FRAME_DISPLAY_STEP):
+                continue
+            traces.extend(self.axis_traces(frame, PATH_FRAME_LENGTH_MM, f"Path frame {index}"))
+
+    def animation_data(self) -> list[go.Frame]:
+        frames = []
+        for index in range(self.animation_frames):
+            frames.append(
+                go.Frame(
+                    name=str(index),
+                    data=self.animation_frame_traces(index),
+                    traces=self.animated_trace_indices,
+                )
+            )
+        return frames
+
+    def animation_frame_traces(self, index: int) -> list[go.BaseTraceType]:
+        if self.surface_path is not None:
+            return self.path_frame_traces(index)
+        q = self.robot_model.trajectory(self.animation_frames)[index]
+        return self.robot_frame_traces(q)
+
+    def robot_frame_traces(self, q: np.ndarray) -> list[go.BaseTraceType]:
+        traces: list[go.BaseTraceType] = []
+        for link_name, mesh in self.meshes:
+            transform = self.robot_model.fk_mm(q, link_name)
+            traces.append(self.mesh_frame_trace(mesh, transform))
+        for link_name, length in self.frame_links:
+            transform = self.robot_model.display_frame_mm(q, link_name)
+            traces.extend(self.axis_frame_traces(transform, length))
+        return traces
+
+    def path_frame_traces(self, index: int) -> list[go.BaseTraceType]:
+        frame_index = min(index, len(self.target_frames) - 1)
+        q = self.robot_motion_q[frame_index]
+        target_frame = self.target_frames[frame_index]
+        tcp_frame = self.robot_model.tcp_frame_mm(q)
+        traces = self.robot_frame_traces(q)
+        traces.append(self.path_marker_trace(target_frame))
+        traces.extend(self.axis_frame_traces(tcp_frame, TCP_FRAME_LENGTH_MM))
+        return traces
+
+    def load_mesh(self, mesh_path: Path) -> pv.PolyData:
+        mesh = pv.read(mesh_path).extract_surface(algorithm="dataset_surface").triangulate().clean()
+        if mesh.n_cells > 2500:
+            mesh = mesh.decimate(self.mesh_reduction).clean()
+        mesh.points *= MM_PER_METER
+        return mesh
+
+    def mesh_trace(self, mesh: pv.PolyData, transform: np.ndarray, color: list[float], name: str) -> go.Mesh3d:
+        faces = mesh.faces.reshape((-1, 4))[:, 1:]
+        vertices = self.transform_points(np.asarray(mesh.points, dtype=float), transform)
+        rgb = [int(np.clip(channel, 0.0, 1.0) * 255) for channel in color[:3]]
+        opacity = float(color[3]) if len(color) > 3 else 1.0
+        return go.Mesh3d(
+            x=vertices[:, 0],
+            y=vertices[:, 1],
+            z=vertices[:, 2],
+            i=faces[:, 0],
+            j=faces[:, 1],
+            k=faces[:, 2],
+            color=f"rgb({rgb[0]},{rgb[1]},{rgb[2]})",
+            opacity=opacity,
+            name=name,
+            hoverinfo="name",
+            flatshading=False,
+            lighting=dict(ambient=0.45, diffuse=0.75, specular=0.25, roughness=0.7),
+        )
+
+    def trimesh_trace(self, mesh: trimesh.Trimesh, color: list[float], name: str) -> go.Mesh3d:
+        rgb = [int(np.clip(channel, 0.0, 1.0) * 255) for channel in color[:3]]
+        opacity = float(color[3]) if len(color) > 3 else 1.0
+        vertices = np.asarray(mesh.vertices, dtype=float)
+        faces = np.asarray(mesh.faces, dtype=int)
+        return go.Mesh3d(
+            x=vertices[:, 0],
+            y=vertices[:, 1],
+            z=vertices[:, 2],
+            i=faces[:, 0],
+            j=faces[:, 1],
+            k=faces[:, 2],
+            color=f"rgb({rgb[0]},{rgb[1]},{rgb[2]})",
+            opacity=opacity,
+            name=name,
+            hoverinfo="name",
+            flatshading=False,
+        )
+
+    def mesh_frame_trace(self, mesh: pv.PolyData, transform: np.ndarray) -> go.Mesh3d:
+        vertices = self.transform_points(np.asarray(mesh.points, dtype=float), transform)
+        return go.Mesh3d(x=vertices[:, 0], y=vertices[:, 1], z=vertices[:, 2])
+
+    def path_marker_trace(self, frame: np.ndarray) -> go.Scatter3d:
+        origin = frame[:3, 3]
+        return go.Scatter3d(
+            x=[origin[0]],
+            y=[origin[1]],
+            z=[origin[2]],
+            mode="markers",
+            marker=dict(size=7, color="yellow"),
+            name="Current path point",
+            customdata=[self.frame_customdata("Current path point", frame)],
+            hovertemplate=self.pose_hover_template("Current path point"),
+        )
+
+    def axis_traces(self, transform: np.ndarray, length: float, prefix: str) -> list[go.Scatter3d]:
+        origin = transform[:3, 3]
+        axes = (
+            ("X", transform[:3, 0], "red"),
+            ("Y", transform[:3, 1], "green"),
+            ("Z", transform[:3, 2], "blue"),
+        )
+        traces = []
+        for suffix, direction, color in axes:
+            end = origin + direction * length
+            traces.append(
+                go.Scatter3d(
+                    x=[origin[0], end[0]],
+                    y=[origin[1], end[1]],
+                    z=[origin[2], end[2]],
+                    mode="lines+markers",
+                    line=dict(color=color, width=6),
+                    marker=dict(size=3, color=color),
+                    name=f"{prefix} {suffix}",
+                    customdata=[self.frame_customdata(prefix, transform), self.frame_customdata(prefix, transform)],
+                    hovertemplate=self.pose_hover_template(f"{prefix} {suffix}"),
+                    showlegend=False,
+                )
+            )
+        return traces
+
+    def axis_frame_traces(self, transform: np.ndarray, length: float) -> list[go.Scatter3d]:
+        origin = transform[:3, 3]
+        traces = []
+        for suffix, direction, color in (
+            ("X", transform[:3, 0], "red"),
+            ("Y", transform[:3, 1], "green"),
+            ("Z", transform[:3, 2], "blue"),
+        ):
+            end = origin + direction * length
+            traces.append(
+                go.Scatter3d(
+                    x=[origin[0], end[0]],
+                    y=[origin[1], end[1]],
+                    z=[origin[2], end[2]],
+                    mode="lines+markers",
+                    line=dict(color=color, width=6),
+                    marker=dict(size=3, color=color),
+                    name=f"Frame {suffix}",
+                    customdata=[self.frame_customdata("Animated frame", transform), self.frame_customdata("Animated frame", transform)],
+                    hovertemplate=self.pose_hover_template(f"Frame {suffix}"),
+                )
+            )
+        return traces
+
+    def path_point_customdata(self, points: np.ndarray) -> list[list[object]]:
+        data = []
+        for index, point in enumerate(points):
+            data.append([f"Path point {index}", point[0], point[1], point[2], 0.0, 0.0, 0.0])
+        return data
+
+    def frame_customdata(self, label: str, frame: np.ndarray) -> list[object]:
+        xyz = frame[:3, 3]
+        abc = self.frame_abc_deg(frame)
+        return [label, xyz[0], xyz[1], xyz[2], abc[0], abc[1], abc[2]]
+
+    def frame_abc_deg(self, frame: np.ndarray) -> np.ndarray:
+        rotation = frame[:3, :3]
+        b = np.arcsin(np.clip(-rotation[2, 0], -1.0, 1.0))
+        cosine_b = float(np.cos(b))
+        if abs(cosine_b) > 1e-9:
+            a = np.arctan2(rotation[1, 0], rotation[0, 0])
+            c = np.arctan2(rotation[2, 1], rotation[2, 2])
+        else:
+            a = np.arctan2(-rotation[0, 1], rotation[1, 1])
+            c = 0.0
+        return np.degrees([a, b, c])
+
+    def pose_hover_template(self, fallback_label: str) -> str:
+        return (
+            f"<b>{fallback_label}</b><br>"
+            "Name: %{customdata[0]}<br>"
+            "X: %{customdata[1]:.2f} mm<br>"
+            "Y: %{customdata[2]:.2f} mm<br>"
+            "Z: %{customdata[3]:.2f} mm<br>"
+            "A: %{customdata[4]:.2f} deg<br>"
+            "B: %{customdata[5]:.2f} deg<br>"
+            "C: %{customdata[6]:.2f} deg"
+            "<extra></extra>"
+        )
+
+    def click_readout_script(self) -> str:
+        return """
+        const plot = document.getElementById('{plot_id}');
+        const readout = document.createElement('div');
+        readout.style.position = 'fixed';
+        readout.style.left = '12px';
+        readout.style.bottom = '12px';
+        readout.style.zIndex = '9999';
+        readout.style.padding = '10px 12px';
+        readout.style.background = 'rgba(255,255,255,0.92)';
+        readout.style.border = '1px solid #999';
+        readout.style.font = '13px Arial, sans-serif';
+        readout.style.color = '#111';
+        readout.innerHTML = 'Click a path point or frame axis to inspect XYZ ABC in WCS.';
+        document.body.appendChild(readout);
+        plot.on('plotly_click', function(data) {
+            const point = data.points[0];
+            const row = point.customdata;
+            if (!row) {
+                return;
+            }
+            readout.innerHTML =
+                '<b>' + row[0] + '</b><br>' +
+                'X: ' + Number(row[1]).toFixed(2) + ' mm&nbsp;&nbsp;' +
+                'Y: ' + Number(row[2]).toFixed(2) + ' mm&nbsp;&nbsp;' +
+                'Z: ' + Number(row[3]).toFixed(2) + ' mm<br>' +
+                'A: ' + Number(row[4]).toFixed(2) + ' deg&nbsp;&nbsp;' +
+                'B: ' + Number(row[5]).toFixed(2) + ' deg&nbsp;&nbsp;' +
+                'C: ' + Number(row[6]).toFixed(2) + ' deg';
+        });
+        """
+
+    def floor_trace(self) -> go.Mesh3d:
+        vertices = np.array(
+            [
+                [-450.0, -650.0, -20.0],
+                [1450.0, -650.0, -20.0],
+                [1450.0, 650.0, -20.0],
+                [-450.0, 650.0, -20.0],
+            ],
+            dtype=float,
+        )
+        return go.Mesh3d(
+            x=vertices[:, 0],
+            y=vertices[:, 1],
+            z=vertices[:, 2],
+            i=[0, 0],
+            j=[1, 2],
+            k=[2, 3],
+            color="rgb(185,185,185)",
+            opacity=0.55,
+            name="Floor",
+            hoverinfo="name",
+        )
+
+    def playback_buttons(self) -> dict:
+        return dict(
+            type="buttons",
+            direction="left",
+            x=0.02,
+            y=0.98,
+            buttons=[
+                dict(
+                    label="Play",
+                    method="animate",
+                    args=[
+                        None,
+                        dict(
+                            frame=dict(duration=self.animation_frame_ms, redraw=True),
+                            transition=dict(duration=0),
+                            fromcurrent=True,
+                            mode="immediate",
+                        ),
+                    ],
+                ),
+                dict(
+                    label="Pause",
+                    method="animate",
+                    args=[
+                        [None],
+                        dict(frame=dict(duration=0, redraw=False), transition=dict(duration=0), mode="immediate"),
+                    ],
+                ),
+            ],
+        )
+
+    def frame_slider(self) -> dict:
+        steps = []
+        for index in range(self.animation_frames):
+            steps.append(
+                dict(
+                    label=str(index),
+                    method="animate",
+                    args=[
+                        [str(index)],
+                        dict(frame=dict(duration=0, redraw=True), transition=dict(duration=0), mode="immediate"),
+                    ],
+                )
+            )
+        return dict(active=0, currentvalue=dict(prefix="Frame "), pad=dict(t=35), steps=steps)
+
+    def transform_points(self, points: np.ndarray, transform: np.ndarray) -> np.ndarray:
+        homogeneous = np.column_stack((points, np.ones(len(points))))
+        return (transform @ homogeneous.T).T[:, :3]
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Step 1 environment setup check for the RTB + Swift robot workflow."
-    )
-    parser.add_argument(
-        "--show-swift",
-        action="store_true",
-        help="Open the visual Swift environment with WCS axes.",
-    )
-    parser.add_argument(
-        "--no-robot",
-        action="store_true",
-        help="With --show-swift, show only the WCS environment and no robot.",
-    )
-    parser.add_argument(
-        "--browser",
-        default=None,
-        help="With --show-swift, choose a browser controller such as chrome or windows-default.",
-    )
-    args = parser.parse_args()
-
-    print("Robot6DOFPathplanning environment setup")
-    print("=" * 42)
     print(f"WCS XYZ mm:  {WCS_XYZ_MM}")
     print(f"WCS ABC deg: {WCS_ABC_DEG}")
-    print()
 
-    if args.show_swift:
-        scene = SwiftScene(browser=args.browser)
-        scene.build(show_robot=not args.no_robot)
+    robot_model = RobotModel(ROBOT_URDF, ROBOT_HOME_Q_DEG, ROBOT_TARGET_Q_DEG)
+    workobject = WorkObjectModel(WORKOBJECT_STL)
+    selection = SurfaceSelector(workobject).select()
+    surface_path = SurfacePath(workobject, selection)
 
-    print("Environment setup check complete.")
-    print("Next step will be adding the WCS robot scene in Swift, without path planning yet.")
+    print(f"Selected STL surface faces: {len(selection.face_indices)}")
+    print(f"Generated surface path frames: {len(surface_path.frames)}")
+
+    simulator = RobotHtmlSimulator(robot_model, HTML_OUTPUT, workobject, surface_path)
+    output_path = simulator.write()
+    print(f"HTML viewer written to: {output_path}")
+    simulator.open()
 
 
 if __name__ == "__main__":
