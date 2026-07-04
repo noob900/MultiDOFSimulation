@@ -37,18 +37,30 @@ C-/
 
 ### Installation
 
+This repository uses a local Python virtual environment in `.venv/`.
+
 ```bash
 git clone <your-repo-url>
-cd C-
+cd MultiDOFSimulation
 python -m venv .venv
 .\.venv\Scripts\activate
-pip install pybullet numpy opencv-python matplotlib pandas pygame
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-For the CAD/toolpath workflow:
+If you do not activate the environment, run scripts with the environment's Python directly:
 
 ```bash
-pip install -r Slicing/StepRobotFrames/requirements.txt
+.\.venv\Scripts\python.exe Slicing\Robot6DOFPathplanning.py
+```
+
+The top-level `requirements.txt` includes the packages used by the slicing, robot simulation, mesh visualization, and STEP/CAD workflows. The nested `Slicing/StepRobotFrames/requirements.txt` is kept for that subtool, but installing the top-level requirements is the recommended setup.
+
+### Verify Environment
+
+```bash
+.\.venv\Scripts\python.exe -m pip list
+.\.venv\Scripts\python.exe -c "import numpy, scipy, trimesh, pyvista, plotly, pybullet, roboticstoolbox, spatialmath, cadquery; print('Environment ready')"
 ```
 
 ### Run Examples
