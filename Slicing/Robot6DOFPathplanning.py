@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -665,7 +667,12 @@ class RobotHtmlSimulator:
         return self.output_path
 
     def open(self) -> None:
-        os.startfile(self.output_path)
+        if sys.platform == "win32":
+            os.startfile(self.output_path)
+        elif sys.platform == "darwin":
+            subprocess.run(["open", str(self.output_path)], check=False)
+        else:
+            subprocess.run(["xdg-open", str(self.output_path)], check=False)
 
     def initial_traces(self) -> list[go.BaseTraceType]:
         traces: list[go.BaseTraceType] = [self.floor_trace()]

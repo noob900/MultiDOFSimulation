@@ -1,127 +1,82 @@
-# C- Project Portfolio
+# MultiDOFSimulation
 
-A collection of robotics, algorithms, utilities, data, image-processing, slicing, and mathematics projects organized by topic.
+Robot path-planning, mesh slicing, and CAD tooling for a Kuka KR10.
 
-## Project Structure
+## How to run
 
-```text
-C-/
-|-- algorithms/            # Problem solving, C++ practice, puzzle scripts
-|-- Controls/              # Control-system experiments
-|-- data/                  # Small datasets and raw data
-|-- hardware_control/      # Camera and hardware interface experiments
-|-- image_processing/      # Computer vision and image analysis
-|-- mathematics/           # MATLAB/Octave computations
-|-- robotics/              # Robot simulations, controls, and URDF models
-|-- Slicing/               # Mesh slicing, CNC/toolpath, and CAD workflows
-|-- utilities/             # General-purpose utility scripts
-|-- outputs/               # Local generated files, ignored by Git
-`-- Soletair power PLC test code
+**First time only:**
+
+```bash
+brew install python@3.10 cmake
+./setup.sh
 ```
 
-## Quick Navigation
+**Every time after that:**
 
-| Folder | Purpose | Key files |
+```bash
+python run.py
+```
+
+You'll get a menu — pick a number, the script runs. Done.
+
+```
+MultiDOFSimulation — pick a script:
+
+  1. Robot 6DOF path planning + animated HTML (main)
+     Slicing/Robot6DOFPathplanning.py
+     Loads Kuka KR10 URDF + STL, solves IK, writes Robot6DOFPathplanning.html.
+
+  2. Kinematics sandbox (Swift viewer)
+  3. CNC toolpath experiment
+  4. Mesh visualization (needs pybullet — disabled on macOS)
+
+  q. quit
+```
+
+## What each script does
+
+| # | Script | Output |
 | --- | --- | --- |
-| `robotics/` | Robot simulation, navigation, and controls | `quadbot.py`, `Autonomous.py`, `RRTbase.py` |
-| `Slicing/` | Mesh visualization and toolpath generation | `meshvisual.py`, `CNCtoolpath.py` |
-| `Slicing/StepRobotFrames/` | CAD-to-robot-frame tooling | `step_to_robot_frames.py`, `cad_processor.py` |
-| `algorithms/` | Algorithm practice and puzzle solving | `Mazegeneration.py`, `Puzzlesolve.py` |
-| `utilities/` | Plotting, scraping, calculators, ASCII media | `scrapper.py`, `class_plot.py` |
-| `hardware_control/` | Hardware and webcam access | `camera acess.py` |
-| `image_processing/` | Computer vision filters and processing | `Image_processing.py` |
-| `data/` | Datasets and data examples | `economy_of_finland.csv` |
-| `mathematics/` | Mathematical modeling |  |
+| 1 | [Slicing/Robot6DOFPathplanning.py](Slicing/Robot6DOFPathplanning.py) | `Slicing/Robot6DOFPathplanning.html` — interactive Plotly viewer, auto-opens |
+| 2 | [Slicing/rtb_swift_kinematics_sandbox.py](Slicing/rtb_swift_kinematics_sandbox.py) | Browser Swift window (roboticstoolbox) |
+| 3 | [Slicing/CNCtoolpath.py](Slicing/CNCtoolpath.py) | Toolpath over an STL |
+| 4 | [Slicing/meshvisual.py](Slicing/meshvisual.py) | PyBullet window — see [PyBullet note](#pybullet-on-macos) |
 
-## Getting Started
+## What `setup.sh` does
 
-### Installation
+1. Creates `.venv/` with Python 3.10.
+2. Installs `requirements.txt` + `xacro`.
+3. `git submodule update --init` — fetches the ROS-Industrial `kuka_experimental` package into [Slicing/robot_models/](Slicing/robot_models/).
+4. Resolves ROS `$(find pkg)` references in the `.xacro` files to absolute paths.
+5. Compiles `kr10r1100sixx.xacro` → `kr10r1100sixx_pybullet.urdf`.
+6. Rewrites `package://` mesh URIs to absolute paths so roboticstoolbox/pyvista can load them.
 
-This repository uses a local Python virtual environment in `.venv/`.
+Safe to re-run; skips the URDF step if it already exists.
 
-```bash
-git clone <your-repo-url>
-cd MultiDOFSimulation
-python -m venv .venv
-.\.venv\Scripts\activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+## PyBullet on macOS
+
+`pybullet` is commented out in `requirements.txt` because its bundled zlib clashes with the modern Xcode SDK and pip can't build it on Apple Silicon. Only [Slicing/meshvisual.py](Slicing/meshvisual.py) uses it — everything else works without it. Use conda or a Linux/Windows machine if you need it.
+
+## Layout
+
+```
+MultiDOFSimulation/
+├── run.py                  # interactive launcher (this is the starting point)
+├── setup.sh                # one-shot setup
+├── requirements.txt
+├── Slicing/
+│   ├── Robot6DOFPathplanning.py   # option 1 — main
+│   ├── rtb_swift_kinematics_sandbox.py
+│   ├── CNCtoolpath.py
+│   ├── meshvisual.py              # needs pybullet
+│   ├── Ramp.stl, *.stl, *.obj     # work-object meshes
+│   ├── robot_models/kuka_experimental/  # git submodule
+│   └── StepRobotFrames/           # CAD-to-robot-frame tools
+└── .venv/                  # created by setup.sh (git-ignored)
 ```
 
-If you do not activate the environment, run scripts with the environment's Python directly:
+## Pin notes
 
-```bash
-.\.venv\Scripts\python.exe Slicing\Robot6DOFPathplanning.py
-```
-
-The top-level `requirements.txt` includes the packages used by the slicing, robot simulation, mesh visualization, and STEP/CAD workflows. The nested `Slicing/StepRobotFrames/requirements.txt` is kept for that subtool, but installing the top-level requirements is the recommended setup.
-
-### Verify Environment
-
-```bash
-.\.venv\Scripts\python.exe -m pip list
-.\.venv\Scripts\python.exe -c "import numpy, scipy, trimesh, pyvista, plotly, pybullet, roboticstoolbox, spatialmath, cadquery; print('Environment ready')"
-```
-
-### Run Examples
-
-Quadbot simulation:
-
-```bash
-cd robotics
-python quadbot.py
-```
-
-Maze generation:
-
-```bash
-cd algorithms
-python Mazegeneration.py
-```
-
-Image processing:
-
-```bash
-cd image_processing
-python Image_processing.py
-```
-
-## Project Details
-
-- **Robotics:** PyBullet simulations, URDF models, autonomous navigation, and robot control.
-- **Slicing:** Mesh visualization, slicing, CNC/toolpath experiments, and CAD-to-robot-frame utilities.
-- **Algorithms:** Competitive-programming practice, maze generation, and puzzle solving.
-- **Utilities:** Data processing, plotting, web scraping, and small helper tools.
-- **Hardware control:** Camera and device interface experiments.
-- **Image processing:** Filters, edge detection, and computer-vision workflows.
-- **Data:** Small datasets and analysis examples.
-- **Mathematics:** Numerical methods and MATLAB/Octave modeling.
-
-## Tech Stack
-
-- Python 3.x
-- C++
-- MATLAB/Octave
-- HTML/CSS
-- PyBullet, OpenCV, NumPy, Pandas, Matplotlib, PyVista, Trimesh, CadQuery
-
-## Repository Notes
-
-- Generated files belong in `outputs/` and are ignored by Git.
-- Virtual environments belong in `.venv/` and are ignored by Git.
-- Rebuild C++ executables locally instead of committing `.exe` files.
-- Python bytecode caches are ignored.
-
-## Contributing
-
-1. Create or update the relevant project folder.
-2. Add a short `README.md` when a folder needs setup or usage notes.
-3. Keep generated outputs out of commits unless they are intentional deliverables.
-4. Test scripts locally before committing.
-
-## License
-
-This project portfolio is organized for learning and development purposes.
-
-**Last updated:** June 25, 2026  
-**Status:** Active development
+- `numpy<2` — `spatialgeometry` was built against the numpy 1.x C ABI.
+- `cadquery==2.4.0` — matches `cadquery-ocp` 7.7.x wheels for Python 3.10 arm64.
+- Python 3.10 — newer versions may not resolve `roboticstoolbox-python`/`spatialgeometry`/`cadquery-ocp` wheels.

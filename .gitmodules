@@ -1,0 +1,3 @@
+[submodule "Slicing/robot_models/kuka_experimental"]
+	path = Slicing/robot_models/kuka_experimental
+	url = https://github.com/ros-industrial/kuka_experimental.git

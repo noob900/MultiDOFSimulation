@@ -6,10 +6,10 @@ pyvista
 vtk==9.3.1
 trimesh
 rtree
-pybullet
+# pybullet  # disabled on macOS: upstream source fails to build against modern Xcode SDK. Only meshvisual.py uses it.
 roboticstoolbox-python
 spatialmath-python
 spatialgeometry
 swift-sim
-nlopt<2.8
+nlopt
 cadquery==2.4.0
