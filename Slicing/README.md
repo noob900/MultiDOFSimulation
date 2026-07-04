@@ -522,3 +522,103 @@ Try reducing:
 - `POINTS_PER_LAYER`
 - `MAX_FRAME_PREVIEW_COUNT`
 
+## `Robot6DOFPathplanning.py` Variables
+
+This section explains the main variables at the top of `Robot6DOFPathplanning.py`.
+
+### File And Path Settings
+
+`SCRIPT_DIR` = Absolute path to the `Slicing/` folder.
+
+`ROBOT_URDF` = Path to the KUKA KR10 URDF robot model.
+
+`HTML_OUTPUT` = Output path for the generated interactive Plotly HTML simulation.
+
+`WORKOBJECT_STL` = STL file used as the workpiece/workobject. Currently `Ramp.stl`.
+
+### World, Robot, And Workobject Pose
+
+`WCS_XYZ_MM` = World coordinate system origin position in millimeters.
+
+`WCS_ABC_DEG` = World coordinate system orientation in ABC Euler angles, in degrees.
+
+`ROBOT_HOME_Q_DEG` = Robot home joint angles in degrees.
+
+`ROBOT_TARGET_Q_DEG` = Target joint angles for the fallback home-to-target animation.
+
+`WORKOBJECT_POSITION_MM` = Position where the STL workobject centroid is moved in the scene.
+
+### Unit Conversion
+
+`MM_PER_METER` = Converts meters to millimeters.
+
+`METER_PER_MM` = Converts millimeters to meters.
+
+`STL_UNITS_TO_MM` = Scale factor applied to the STL file.
+
+### Mesh And Animation
+
+`MESH_REDUCTION` = Decimation amount for large robot meshes.
+
+`ANIMATION_FRAMES` = Number of animation frames for the default home-to-target animation.
+
+`ANIMATION_FRAME_MS` = Playback duration per animation frame in milliseconds.
+
+### Surface Selection And Path Spacing
+
+`SURFACE_NORMAL_ANGLE_DEG` = Maximum normal-angle difference for selecting connected surface faces.
+
+`SURFACE_LINE_SPACING_MM` = Distance between generated scan lines on the selected surface.
+
+`SURFACE_POINT_SPACING_MM` = Approximate distance between sampled points along each scan line.
+
+### Tool, Flange, And TCP Frames
+
+`END_EFFECTOR_LINK` = Robot link used as the IK end-effector.
+
+`FLANGE_ABC_FROM_URDF_DEG` = Rotation correction from the URDF flange frame to the working flange frame.
+
+`TCP_OFFSET_FROM_FLANGE_MM` = Tool center point offset from the flange, in millimeters.
+
+`TCP_ABC_FROM_FLANGE_DEG` = TCP orientation relative to the flange, in degrees.
+
+`TCP_ABC_FROM_PATH_DEG` = TCP orientation relative to each generated path frame.
+
+`TOOL_STANDOFF_MM` = Distance the TCP target is offset away from the selected surface.
+
+### IK And Path Sampling
+
+`MAX_IK_FRAMES` = Maximum number of surface path frames sent through inverse kinematics.
+
+`IK_FRONT_J1_LIMIT_DEG` = Soft front-side limit for robot joint 1.
+
+`IK_BASE_SIDE_PENALTY` = Penalty added when joint 1 exceeds `IK_FRONT_J1_LIMIT_DEG`.
+
+`IK_CONTINUITY_PENALTY` = Penalty for large jumps from the previous IK solution.
+
+`IK_HOME_POSTURE_PENALTY` = Penalty for moving far away from the home posture.
+
+`IK_RECOVERY_ERROR_MM` = Position-error threshold that triggers extra IK recovery seeds.
+
+`IK_RECOVERY_SEEDS_DEG` = Extra joint-angle seed postures used when IK needs recovery.
+
+### Frame Display Lengths
+
+`WCS_FRAME_LENGTH_MM` = Length of the world coordinate frame axes in the HTML scene.
+
+`ROBOT_FRAME_LENGTH_MM` = Length of most robot link frame axes.
+
+`FLANGE_FRAME_LENGTH_MM` = Length of the flange frame axes.
+
+`TCP_FRAME_LENGTH_MM` = Length of the TCP frame axes.
+
+`PATH_FRAME_LENGTH_MM` = Length of the static path frame axes shown along the generated surface path.
+
+`PATH_FRAME_DISPLAY_STEP` = Shows every Nth path frame.
+
+### `SurfaceSelection`
+
+`seed_face_index` = Triangle face index clicked in the PyVista selector.
+
+`face_indices` = All connected triangle face indices selected as part of the same surface patch.
+
