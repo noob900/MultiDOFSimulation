@@ -538,15 +538,13 @@ This section explains the main variables at the top of `Robot6DOFPathplanning.py
 
 ### World, Robot, And Workobject Pose
 
-`WCS_XYZ_MM` = World coordinate system origin position in millimeters.
-
-`WCS_ABC_DEG` = World coordinate system orientation in ABC Euler angles, in degrees.
+`WCS_XYZABC` = World coordinate system pose: X/Y/Z position in millimeters followed by A/B/C Euler angles in degrees.
 
 `ROBOT_HOME_Q_DEG` = Robot home joint angles in degrees.
 
 `ROBOT_TARGET_Q_DEG` = Target joint angles for the fallback home-to-target animation.
 
-`WORKOBJECT_POSITION_MM` = Position where the STL workobject centroid is moved in the scene.
+`WORKOBJECT_XYZABC` = Workobject pose relative to WCS: X/Y/Z position in millimeters followed by A/B/C Euler angles in degrees.
 
 ### Unit Conversion
 
@@ -560,7 +558,11 @@ This section explains the main variables at the top of `Robot6DOFPathplanning.py
 
 `MESH_REDUCTION` = Decimation amount for large robot meshes.
 
-`ANIMATION_FRAMES` = Number of animation frames for the default home-to-target animation.
+`ANIMATION_FPS` = Target browser animation frame rate.
+
+`ANIMATION_DURATION_S` = Target playback duration in seconds.
+
+`ANIMATION_FRAMES` = Number of interpolated browser animation frames.
 
 `ANIMATION_FRAME_MS` = Playback duration per animation frame in milliseconds.
 
@@ -576,13 +578,11 @@ This section explains the main variables at the top of `Robot6DOFPathplanning.py
 
 `END_EFFECTOR_LINK` = Robot link used as the IK end-effector.
 
-`FLANGE_ABC_FROM_URDF_DEG` = Rotation correction from the URDF flange frame to the working flange frame.
+`FLANGE_XYZABC_FROM_URDF` = Working flange pose relative to the URDF flange frame: X/Y/Z offset in millimeters followed by A/B/C Euler angles in degrees.
 
-`TCP_OFFSET_FROM_FLANGE_MM` = Tool center point offset from the flange, in millimeters.
+`TCP_XYZABC_FROM_FLANGE` = TCP pose relative to the flange: X/Y/Z offset in millimeters followed by A/B/C Euler angles in degrees.
 
-`TCP_ABC_FROM_FLANGE_DEG` = TCP orientation relative to the flange, in degrees.
-
-`TCP_ABC_FROM_PATH_DEG` = TCP orientation relative to each generated path frame.
+`TCP_XYZABC_FROM_PATH` = TCP pose relative to each generated path frame: X/Y/Z offset in millimeters followed by A/B/C Euler angles in degrees.
 
 `TOOL_STANDOFF_MM` = Distance the TCP target is offset away from the selected surface.
 
@@ -605,6 +605,8 @@ This section explains the main variables at the top of `Robot6DOFPathplanning.py
 ### Frame Display Lengths
 
 `WCS_FRAME_LENGTH_MM` = Length of the world coordinate frame axes in the HTML scene.
+
+`WORKOBJECT_FRAME_LENGTH_MM` = Length of the workobject coordinate frame axes in the HTML scene.
 
 `ROBOT_FRAME_LENGTH_MM` = Length of most robot link frame axes.
 

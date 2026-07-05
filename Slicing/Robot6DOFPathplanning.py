@@ -25,35 +25,42 @@ ROBOT_URDF = (
 )
 HTML_OUTPUT = SCRIPT_DIR / "Robot6DOFPathplanning.html"
 WORKOBJECT_STL = SCRIPT_DIR / "Ramp.stl"
+AUTO_OPEN_HTML = True
 
-WCS_XYZ_MM = (0.0, 0.0, 0.0)
-WCS_ABC_DEG = (0.0, 0.0, 0.0)
+WCS_XYZABC = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
 ROBOT_HOME_Q_DEG = (0.0, -90.0, 90.0, 0.0, 0.0, 0.0)
 ROBOT_TARGET_Q_DEG = (35.0, -65.0, 70.0, 25.0, 45.0, -30.0)
 
 MESH_REDUCTION = 0.82
-ANIMATION_FRAMES = 40
-ANIMATION_FRAME_MS = 70
+ANIMATION_FPS = 60
+ANIMATION_DURATION_S = 5.0
+ANIMATION_FRAMES = int(ANIMATION_FPS * ANIMATION_DURATION_S)
+ANIMATION_FRAME_MS = round(1000 / ANIMATION_FPS)
 MM_PER_METER = 1000.0
 METER_PER_MM = 0.001
 STL_UNITS_TO_MM = 1.0
-WORKOBJECT_POSITION_MM = np.array([620.0, 0.0, 180.0], dtype=float)
+WORKOBJECT_XYZABC = np.array([620.0, 0.0, 100, 0.0, 0.0, 0], dtype=float)
 SURFACE_NORMAL_ANGLE_DEG = 20.0
 SURFACE_LINE_SPACING_MM = 25.0
-SURFACE_POINT_SPACING_MM = 25.0
+SURFACE_POINT_SPACING_MM = 15
 END_EFFECTOR_LINK = "flange"
-FLANGE_ABC_FROM_URDF_DEG = (0.0, 90.0, 0.0)
-TCP_OFFSET_FROM_FLANGE_MM = np.array([0, 0.0, 100], dtype=float)
-TCP_ABC_FROM_FLANGE_DEG = (0.0, 0.0, 0.0)
-TCP_ABC_FROM_PATH_DEG = (0.0, 180.0, 0.0)
+
+FLANGE_XYZABC_FROM_URDF = np.array([0.0, 0.0, 0.0, 0.0, 90.0, 0.0], dtype=float)
+TCP_XYZABC_FROM_FLANGE = np.array([0.0, 0.0, 100.0, 0.0, 0.0, 0.0], dtype=float)
+TCP_XYZABC_FROM_PATH = np.array([0.0, 0.0, 0.0, 0.0, 180.0, 0.0], dtype=float)
 TOOL_STANDOFF_MM = 100.0
 MAX_IK_FRAMES = 35
+
 WCS_FRAME_LENGTH_MM = 220.0
+WORKOBJECT_FRAME_LENGTH_MM = 200
 ROBOT_FRAME_LENGTH_MM = 70.0
 FLANGE_FRAME_LENGTH_MM = 45
 TCP_FRAME_LENGTH_MM = 45.0
-PATH_FRAME_LENGTH_MM = 35.0
-PATH_FRAME_DISPLAY_STEP = 1
+PATH_FRAME_LENGTH_MM = 20
+PATH_FRAME_DISPLAY_STEP = 5
+FRAME_AXIS_LINE_WIDTH = 2
+FRAME_AXIS_MARKER_SIZE = 2
+
 IK_FRONT_J1_LIMIT_DEG = 100.0
 IK_BASE_SIDE_PENALTY = 20.0
 IK_CONTINUITY_PENALTY = 0.03
@@ -65,6 +72,39 @@ IK_RECOVERY_SEEDS_DEG = (
     (0.0, 90.0, 90.0, 0.0, 0.0, 0.0),
     (0.0, 90.0, -120.0, 0.0, -60.0, 0.0),
 )
+
+
+def xyzabc_frame_mm(xyzabc) -> np.ndarray:
+    pose = np.asarray(xyzabc, dtype=float)
+    if pose.shape != (6,):
+        raise ValueError("Pose must contain six values: X, Y, Z, A, B, C.")
+    frame = np.eye(4)
+    frame[:3, :3] = abc_rotation_matrix(pose[3:])
+    frame[:3, 3] = pose[:3]
+    return frame
+
+
+def abc_rotation_matrix(abc_deg) -> np.ndarray:
+    a, b, c = np.radians(np.asarray(abc_deg, dtype=float))
+    return rotation_z(a) @ rotation_y(b) @ rotation_x(c)
+
+
+def rotation_x(angle: float) -> np.ndarray:
+    cosine = float(np.cos(angle))
+    sine = float(np.sin(angle))
+    return np.array([[1.0, 0.0, 0.0], [0.0, cosine, -sine], [0.0, sine, cosine]], dtype=float)
+
+
+def rotation_y(angle: float) -> np.ndarray:
+    cosine = float(np.cos(angle))
+    sine = float(np.sin(angle))
+    return np.array([[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]], dtype=float)
+
+
+def rotation_z(angle: float) -> np.ndarray:
+    cosine = float(np.cos(angle))
+    sine = float(np.sin(angle))
+    return np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]], dtype=float)
 
 
 @dataclass
@@ -118,15 +158,10 @@ class RobotModel:
         return self.fk_mm(q, link_name)
 
     def make_flange_from_urdf_mm(self) -> np.ndarray:
-        frame = np.eye(4)
-        frame[:3, :3] = self.abc_rotation_matrix(FLANGE_ABC_FROM_URDF_DEG)
-        return frame
+        return xyzabc_frame_mm(FLANGE_XYZABC_FROM_URDF)
 
     def make_tcp_from_flange_mm(self) -> np.ndarray:
-        frame = np.eye(4)
-        frame[:3, :3] = self.abc_rotation_matrix(TCP_ABC_FROM_FLANGE_DEG)
-        frame[:3, 3] = TCP_OFFSET_FROM_FLANGE_MM
-        return frame
+        return xyzabc_frame_mm(TCP_XYZABC_FROM_FLANGE)
 
     def frame_m_to_mm(self, frame_m: np.ndarray) -> np.ndarray:
         frame_mm = np.asarray(frame_m, dtype=float).copy()
@@ -139,8 +174,7 @@ class RobotModel:
         return frame_m
 
     def abc_rotation_matrix(self, abc_deg) -> np.ndarray:
-        a, b, c = np.radians(np.asarray(abc_deg, dtype=float))
-        return self.rotation_z(a) @ self.rotation_y(b) @ self.rotation_x(c)
+        return abc_rotation_matrix(abc_deg)
 
     def rotation_x(self, angle: float) -> np.ndarray:
         cosine = float(np.cos(angle))
@@ -284,10 +318,24 @@ class RobotModel:
 
 
 class WorkObjectModel:
-    def __init__(self, stl_path: Path, scale: float = STL_UNITS_TO_MM, position: np.ndarray = WORKOBJECT_POSITION_MM):
+    def __init__(
+        self,
+        stl_path: Path,
+        scale: float = STL_UNITS_TO_MM,
+        xyzabc: np.ndarray = WORKOBJECT_XYZABC,
+        wcs_xyzabc: np.ndarray = WCS_XYZABC,
+    ):
         self.stl_path = stl_path
         self.scale = float(scale)
-        self.position = np.asarray(position, dtype=float)
+        self.xyzabc = np.asarray(xyzabc, dtype=float)
+        if self.xyzabc.shape != (6,):
+            raise ValueError("Workobject pose must contain six values: X, Y, Z, A, B, C.")
+        self.wcs_xyzabc = np.asarray(wcs_xyzabc, dtype=float)
+        self.local_frame_mm = xyzabc_frame_mm(self.xyzabc)
+        self.wcs_frame_mm = xyzabc_frame_mm(self.wcs_xyzabc)
+        self.frame_mm = self.wcs_frame_mm @ self.local_frame_mm
+        self.position = self.frame_mm[:3, 3]
+        self.abc_deg = self.xyzabc[3:]
         self.mesh = self.load_mesh()
 
     def load_mesh(self) -> trimesh.Trimesh:
@@ -295,16 +343,46 @@ class WorkObjectModel:
             raise FileNotFoundError(f"Workobject STL was not found: {self.stl_path}")
         mesh = trimesh.load(self.stl_path, force="mesh")
         if mesh.is_empty:
-            raise ValueError(f"Workobject STL is empty: {self.stl_path}")
+            file_size = self.stl_path.stat().st_size
+            if self.stl_path.suffix.lower() == ".stl" and file_size <= 84:
+                raise ValueError(
+                    f"Workobject STL has no triangles: {self.stl_path}. "
+                    "Choose/export an STL that contains surface geometry."
+                )
+            raise ValueError(f"Workobject mesh loaded with no geometry: {self.stl_path}")
         mesh.apply_translation(-mesh.centroid)
         mesh.apply_scale(self.scale)
-        mesh.apply_translation(self.position)
+        mesh.apply_transform(self.pose_frame_mm())
         return mesh
+
+    def pose_frame_mm(self, include_position: bool = True) -> np.ndarray:
+        frame = self.frame_mm.copy()
+        if not include_position:
+            frame[:3, 3] = 0.0
+        return frame
 
     def pyvista_mesh(self, face_indices: np.ndarray | None = None) -> pv.PolyData:
         faces = self.mesh.faces if face_indices is None else self.mesh.faces[np.asarray(face_indices, dtype=int)]
         pyvista_faces = np.hstack((np.full((len(faces), 1), 3), faces))
         return pv.PolyData(self.mesh.vertices, pyvista_faces)
+
+    def abc_rotation_matrix(self, abc_deg) -> np.ndarray:
+        return abc_rotation_matrix(abc_deg)
+
+    def rotation_x(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[1.0, 0.0, 0.0], [0.0, cosine, -sine], [0.0, sine, cosine]], dtype=float)
+
+    def rotation_y(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]], dtype=float)
+
+    def rotation_z(self, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        return np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]], dtype=float)
 
 
 class SurfaceSelector:
@@ -486,11 +564,11 @@ class SurfacePath:
 
     def target_frames(self, max_count: int = MAX_IK_FRAMES, standoff: float = TOOL_STANDOFF_MM) -> list[np.ndarray]:
         frames = []
-        tcp_from_path = self.abc_rotation_matrix(TCP_ABC_FROM_PATH_DEG)
+        tcp_from_path = xyzabc_frame_mm(TCP_XYZABC_FROM_PATH)
         for frame in self.sampled_frames(max_count):
             target = frame.copy()
             target[:3, 3] = target[:3, 3] + target[:3, 2] * standoff
-            target[:3, :3] = target[:3, :3] @ tcp_from_path
+            target = target @ tcp_from_path
             frames.append(target)
         return frames
 
@@ -590,8 +668,7 @@ class SurfacePath:
         return np.asarray(vector, dtype=float) / length
 
     def abc_rotation_matrix(self, abc_deg) -> np.ndarray:
-        a, b, c = np.radians(np.asarray(abc_deg, dtype=float))
-        return self.rotation_z(a) @ self.rotation_y(b) @ self.rotation_x(c)
+        return abc_rotation_matrix(abc_deg)
 
     def rotation_x(self, angle: float) -> np.ndarray:
         cosine = float(np.cos(angle))
@@ -627,17 +704,59 @@ class RobotHtmlSimulator:
         self.mesh_reduction = mesh_reduction
         self.animation_frame_ms = animation_frame_ms
         self.target_frames = self.surface_path.target_frames() if self.surface_path is not None else []
-        self.animation_frames = self.path_frame_count(animation_frames)
         self.meshes: list[tuple[str, pv.PolyData]] = []
         self.frame_links = self.robot_model.frame_links()
         self.animated_trace_indices: list[int] = []
         self.path_trace_indices: list[int] = []
         self.robot_motion_q = self.robot_model.solve_ik_path(self.target_frames) if self.target_frames else []
+        self.animation_frames = self.path_frame_count(animation_frames)
+        self.playback_q = self.interpolate_joint_path(self.robot_motion_q, self.animation_frames)
+        self.playback_target_frames = self.interpolate_target_frames(self.target_frames, self.animation_frames)
 
     def path_frame_count(self, fallback_count: int) -> int:
         if self.surface_path is None:
             return fallback_count
-        return max(1, len(self.target_frames))
+        return max(fallback_count, len(self.target_frames), 1)
+
+    def interpolate_joint_path(self, q_values: list[np.ndarray], frame_count: int) -> list[np.ndarray]:
+        if not q_values:
+            return []
+        if len(q_values) == 1 or frame_count <= 1:
+            return [q_values[0].copy()]
+
+        source_positions = np.linspace(0.0, 1.0, len(q_values))
+        playback_positions = np.linspace(0.0, 1.0, frame_count)
+        q_array = np.asarray(q_values, dtype=float)
+        interpolated = []
+        for position in playback_positions:
+            upper = int(np.searchsorted(source_positions, position, side="right"))
+            upper = min(max(upper, 1), len(source_positions) - 1)
+            lower = upper - 1
+            span = source_positions[upper] - source_positions[lower]
+            blend = 0.0 if span <= 1e-12 else (position - source_positions[lower]) / span
+            delta = self.robot_model.wrapped_joints(q_array[upper] - q_array[lower])
+            interpolated.append(self.robot_model.wrapped_joints(q_array[lower] + delta * blend))
+        return interpolated
+
+    def interpolate_target_frames(self, frames: list[np.ndarray], frame_count: int) -> list[np.ndarray]:
+        if not frames:
+            return []
+        if len(frames) == 1 or frame_count <= 1:
+            return [frames[0].copy()]
+
+        source_positions = np.linspace(0.0, 1.0, len(frames))
+        playback_positions = np.linspace(0.0, 1.0, frame_count)
+        interpolated = []
+        for position in playback_positions:
+            upper = int(np.searchsorted(source_positions, position, side="right"))
+            upper = min(max(upper, 1), len(source_positions) - 1)
+            lower = upper - 1
+            span = source_positions[upper] - source_positions[lower]
+            blend = 0.0 if span <= 1e-12 else (position - source_positions[lower]) / span
+            frame = frames[lower].copy()
+            frame[:3, 3] = frames[lower][:3, 3] * (1.0 - blend) + frames[upper][:3, 3] * blend
+            interpolated.append(frame)
+        return interpolated
 
     def write(self) -> Path:
         figure = go.Figure(data=self.initial_traces(), frames=self.animation_data())
@@ -660,16 +779,21 @@ class RobotHtmlSimulator:
             file=self.output_path,
             include_plotlyjs=True,
             auto_open=False,
+            config=dict(scrollZoom=True, responsive=True, displaylogo=False),
             post_script=self.click_readout_script(),
         )
         return self.output_path
 
     def open(self) -> None:
-        os.startfile(self.output_path)
+        try:
+            os.startfile(self.output_path.resolve())
+        except OSError as exc:
+            print(f"Could not open HTML viewer automatically: {exc}")
+            print(f"Open this file manually: {self.output_path.resolve()}")
 
     def initial_traces(self) -> list[go.BaseTraceType]:
         traces: list[go.BaseTraceType] = [self.floor_trace()]
-        traces.extend(self.axis_traces(np.eye(4), WCS_FRAME_LENGTH_MM, "WCS"))
+        traces.extend(self.axis_traces(xyzabc_frame_mm(WCS_XYZABC), WCS_FRAME_LENGTH_MM, "WCS"))
         self.add_workobject_traces(traces)
         self.add_robot_mesh_traces(traces)
         self.add_robot_frame_traces(traces)
@@ -677,8 +801,8 @@ class RobotHtmlSimulator:
         return traces
 
     def initial_robot_q(self) -> np.ndarray:
-        if self.robot_motion_q:
-            return self.robot_motion_q[0]
+        if self.playback_q:
+            return self.playback_q[0]
         return self.robot_model.home_q
 
     def add_robot_mesh_traces(self, traces: list[go.BaseTraceType]) -> None:
@@ -699,6 +823,7 @@ class RobotHtmlSimulator:
         if self.workobject is None:
             return
         traces.append(self.trimesh_trace(self.workobject.mesh, [0.72, 0.72, 0.72, 0.28], "Workobject"))
+        traces.extend(self.axis_traces(self.workobject.pose_frame_mm(), WORKOBJECT_FRAME_LENGTH_MM, "Workobject"))
         if self.surface_path is not None:
             faces = self.surface_path.selection.face_indices
             selected_mesh = self.workobject.mesh.submesh([faces], append=True, repair=False)
@@ -764,9 +889,9 @@ class RobotHtmlSimulator:
         return traces
 
     def path_frame_traces(self, index: int) -> list[go.BaseTraceType]:
-        frame_index = min(index, len(self.target_frames) - 1)
-        q = self.robot_motion_q[frame_index]
-        target_frame = self.target_frames[frame_index]
+        frame_index = min(index, len(self.playback_q) - 1)
+        q = self.playback_q[frame_index]
+        target_frame = self.playback_target_frames[frame_index]
         tcp_frame = self.robot_model.tcp_frame_mm(q)
         traces = self.robot_frame_traces(q)
         traces.append(self.path_marker_trace(target_frame))
@@ -852,8 +977,8 @@ class RobotHtmlSimulator:
                     y=[origin[1], end[1]],
                     z=[origin[2], end[2]],
                     mode="lines+markers",
-                    line=dict(color=color, width=6),
-                    marker=dict(size=3, color=color),
+                    line=dict(color=color, width=FRAME_AXIS_LINE_WIDTH),
+                    marker=dict(size=FRAME_AXIS_MARKER_SIZE, color=color),
                     name=f"{prefix} {suffix}",
                     customdata=[self.frame_customdata(prefix, transform), self.frame_customdata(prefix, transform)],
                     hovertemplate=self.pose_hover_template(f"{prefix} {suffix}"),
@@ -877,8 +1002,8 @@ class RobotHtmlSimulator:
                     y=[origin[1], end[1]],
                     z=[origin[2], end[2]],
                     mode="lines+markers",
-                    line=dict(color=color, width=6),
-                    marker=dict(size=3, color=color),
+                    line=dict(color=color, width=FRAME_AXIS_LINE_WIDTH),
+                    marker=dict(size=FRAME_AXIS_MARKER_SIZE, color=color),
                     name=f"Frame {suffix}",
                     customdata=[self.frame_customdata("Animated frame", transform), self.frame_customdata("Animated frame", transform)],
                     hovertemplate=self.pose_hover_template(f"Frame {suffix}"),
@@ -952,6 +1077,25 @@ class RobotHtmlSimulator:
                 'B: ' + Number(row[5]).toFixed(2) + ' deg&nbsp;&nbsp;' +
                 'C: ' + Number(row[6]).toFixed(2) + ' deg';
         });
+
+        plot.addEventListener('wheel', function(event) {
+            event.preventDefault();
+            const fullScene = plot._fullLayout && plot._fullLayout.scene;
+            const currentCamera = fullScene && fullScene.camera ? fullScene.camera : {};
+            const currentEye = currentCamera.eye || {x: 1.7, y: -1.5, z: 1.0};
+            const zoomFactor = event.deltaY < 0 ? 0.88 : 1.14;
+            const nextCamera = {
+                eye: {
+                    x: currentEye.x * zoomFactor,
+                    y: currentEye.y * zoomFactor,
+                    z: currentEye.z * zoomFactor
+                },
+                up: currentCamera.up,
+                center: currentCamera.center,
+                projection: currentCamera.projection
+            };
+            Plotly.relayout(plot, {'scene.camera': nextCamera});
+        }, {passive: false});
         """
 
     def floor_trace(self) -> go.Mesh3d:
@@ -1029,8 +1173,11 @@ class RobotHtmlSimulator:
 
 
 def main() -> None:
-    print(f"WCS XYZ mm:  {WCS_XYZ_MM}")
-    print(f"WCS ABC deg: {WCS_ABC_DEG}")
+    print(f"WCS XYZABC: {WCS_XYZABC}")
+    print(f"Workobject XYZABC relative to WCS: {WORKOBJECT_XYZABC}")
+    print(f"Flange XYZABC from URDF: {FLANGE_XYZABC_FROM_URDF}")
+    print(f"TCP XYZABC from flange: {TCP_XYZABC_FROM_FLANGE}")
+    print(f"TCP XYZABC from path:   {TCP_XYZABC_FROM_PATH}")
 
     robot_model = RobotModel(ROBOT_URDF, ROBOT_HOME_Q_DEG, ROBOT_TARGET_Q_DEG)
     workobject = WorkObjectModel(WORKOBJECT_STL)
@@ -1043,7 +1190,10 @@ def main() -> None:
     simulator = RobotHtmlSimulator(robot_model, HTML_OUTPUT, workobject, surface_path)
     output_path = simulator.write()
     print(f"HTML viewer written to: {output_path}")
-    simulator.open()
+    if AUTO_OPEN_HTML:
+        simulator.open()
+    else:
+        print(f"Open the viewer manually: {output_path.resolve()}")
 
 
 if __name__ == "__main__":
