@@ -1,9 +1,14 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
+import json
+import mimetypes
 import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from string import Template
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import plotly.graph_objects as go
@@ -21,11 +26,15 @@ ROBOT_URDF = (
     / "kuka_experimental"
     / "kuka_kr10_support"
     / "urdf"
-    / "kr10r1100sixx_pybullet.urdf"
+    / "kr10r1100sixx_welding_torch.urdf"
 )
 HTML_OUTPUT = SCRIPT_DIR / "Robot6DOFPathplanning.html"
+CLICK_READOUT_SCRIPT = SCRIPT_DIR / "Robot6DOFPathplanning_click_readout.js"
 WORKOBJECT_STL = SCRIPT_DIR / "Ramp.stl"
 AUTO_OPEN_HTML = True
+LIVE_SERVER_HOST = "127.0.0.1"
+LIVE_SERVER_PORT = 8765
+LIVE_RECOMPUTE_SEED_FACE = 14
 
 WCS_XYZABC = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=float)
 ROBOT_HOME_Q_DEG = (0.0, -90.0, 90.0, 0.0, 0.0, 0.0)
@@ -528,15 +537,20 @@ class SurfacePath:
         selection: SurfaceSelection,
         line_spacing: float = SURFACE_LINE_SPACING_MM,
         point_spacing: float = SURFACE_POINT_SPACING_MM,
+        manual_points: np.ndarray | None = None,
     ):
         self.workobject = workobject
         self.selection = selection
         self.line_spacing = float(line_spacing)
         self.point_spacing = float(point_spacing)
+        self.manual_points = None if manual_points is None else np.asarray(manual_points, dtype=float)
         self.points: np.ndarray = np.empty((0, 3), dtype=float)
         self.frames: list[np.ndarray] = []
         self.normal = np.array([0.0, 0.0, 1.0], dtype=float)
-        self.generate()
+        if self.manual_points is None:
+            self.generate()
+        else:
+            self.generate_manual()
 
     def generate(self) -> None:
         mesh = self.workobject.mesh
@@ -544,7 +558,7 @@ class SurfacePath:
         triangles = np.asarray(mesh.triangles[face_indices], dtype=float)
         face_normals = np.asarray(mesh.face_normals[face_indices], dtype=float)
         face_areas = np.asarray(mesh.area_faces[face_indices], dtype=float)
-        self.normal = self.normalize(np.sum(face_normals * face_areas[:, None], axis=0))
+        self.normal = self.selected_surface_normal(face_normals, face_areas)
 
         origin = np.mean(triangles.reshape(-1, 3), axis=0)
         u_axis = self.fallback_tangent(self.normal)
@@ -555,6 +569,20 @@ class SurfacePath:
         path_points = self.scanline_points(triangles, origin, u_axis, v_axis, uv_min, uv_max)
         self.points = np.asarray(path_points, dtype=float)
         self.frames = self.make_frames()
+
+    def generate_manual(self) -> None:
+        if self.manual_points.ndim != 2 or self.manual_points.shape[1] != 3 or len(self.manual_points) < 2:
+            raise ValueError("Drawn robot path must contain at least two XYZ points.")
+        mesh = self.workobject.mesh
+        face_indices = np.asarray(self.selection.face_indices, dtype=int)
+        face_normals = np.asarray(mesh.face_normals[face_indices], dtype=float)
+        face_areas = np.asarray(mesh.area_faces[face_indices], dtype=float)
+        self.normal = self.selected_surface_normal(face_normals, face_areas)
+        self.points = self.sample_polyline(self.manual_points)
+        self.frames = self.make_frames()
+
+    def selected_surface_normal(self, face_normals: np.ndarray, face_areas: np.ndarray) -> np.ndarray:
+        return self.normalize(np.sum(face_normals * face_areas[:, None], axis=0))
 
     def sampled_frames(self, max_count: int) -> list[np.ndarray]:
         if len(self.frames) <= max_count:
@@ -619,6 +647,15 @@ class SurfacePath:
         if reverse:
             values = values[::-1]
         return [start * (1.0 - value) + end * value for value in values]
+
+    def sample_polyline(self, points: np.ndarray) -> np.ndarray:
+        sampled: list[np.ndarray] = []
+        for start, end in zip(points[:-1], points[1:]):
+            segment_points = self.sample_segment((start, end), reverse=False)
+            if sampled:
+                segment_points = segment_points[1:]
+            sampled.extend(segment_points)
+        return np.asarray(sampled, dtype=float)
 
     def make_frames(self) -> list[np.ndarray]:
         frames = []
@@ -758,7 +795,7 @@ class RobotHtmlSimulator:
             interpolated.append(frame)
         return interpolated
 
-    def write(self) -> Path:
+    def figure(self) -> go.Figure:
         figure = go.Figure(data=self.initial_traces(), frames=self.animation_data())
         figure.update_layout(
             title="KR10 Robot HTML Simulation",
@@ -774,6 +811,10 @@ class RobotHtmlSimulator:
             margin=dict(l=0, r=0, t=42, b=0),
             showlegend=False,
         )
+        return figure
+
+    def write(self) -> Path:
+        figure = self.figure()
         pio.write_html(
             figure,
             file=self.output_path,
@@ -1048,55 +1089,16 @@ class RobotHtmlSimulator:
         )
 
     def click_readout_script(self) -> str:
-        return """
-        const plot = document.getElementById('{plot_id}');
-        const readout = document.createElement('div');
-        readout.style.position = 'fixed';
-        readout.style.left = '12px';
-        readout.style.bottom = '12px';
-        readout.style.zIndex = '9999';
-        readout.style.padding = '10px 12px';
-        readout.style.background = 'rgba(255,255,255,0.92)';
-        readout.style.border = '1px solid #999';
-        readout.style.font = '13px Arial, sans-serif';
-        readout.style.color = '#111';
-        readout.innerHTML = 'Click a path point or frame axis to inspect XYZ ABC in WCS.';
-        document.body.appendChild(readout);
-        plot.on('plotly_click', function(data) {
-            const point = data.points[0];
-            const row = point.customdata;
-            if (!row) {
-                return;
-            }
-            readout.innerHTML =
-                '<b>' + row[0] + '</b><br>' +
-                'X: ' + Number(row[1]).toFixed(2) + ' mm&nbsp;&nbsp;' +
-                'Y: ' + Number(row[2]).toFixed(2) + ' mm&nbsp;&nbsp;' +
-                'Z: ' + Number(row[3]).toFixed(2) + ' mm<br>' +
-                'A: ' + Number(row[4]).toFixed(2) + ' deg&nbsp;&nbsp;' +
-                'B: ' + Number(row[5]).toFixed(2) + ' deg&nbsp;&nbsp;' +
-                'C: ' + Number(row[6]).toFixed(2) + ' deg';
-        });
-
-        plot.addEventListener('wheel', function(event) {
-            event.preventDefault();
-            const fullScene = plot._fullLayout && plot._fullLayout.scene;
-            const currentCamera = fullScene && fullScene.camera ? fullScene.camera : {};
-            const currentEye = currentCamera.eye || {x: 1.7, y: -1.5, z: 1.0};
-            const zoomFactor = event.deltaY < 0 ? 0.88 : 1.14;
-            const nextCamera = {
-                eye: {
-                    x: currentEye.x * zoomFactor,
-                    y: currentEye.y * zoomFactor,
-                    z: currentEye.z * zoomFactor
-                },
-                up: currentCamera.up,
-                center: currentCamera.center,
-                projection: currentCamera.projection
-            };
-            Plotly.relayout(plot, {'scene.camera': nextCamera});
-        }, {passive: false});
-        """
+        template = Template(CLICK_READOUT_SCRIPT.read_text(encoding="utf-8"))
+        x, y, z, a, b, c = (float(value) for value in WORKOBJECT_XYZABC)
+        return template.safe_substitute(
+            workobject_x=x,
+            workobject_y=y,
+            workobject_z=z,
+            workobject_a=a,
+            workobject_b=b,
+            workobject_c=c,
+        )
 
     def floor_trace(self) -> go.Mesh3d:
         vertices = np.array(
@@ -1172,6 +1174,129 @@ class RobotHtmlSimulator:
         return (transform @ homogeneous.T).T[:, :3]
 
 
+def build_simulation(
+    robot_model: RobotModel,
+    workobject_xyzabc: np.ndarray = WORKOBJECT_XYZABC,
+    seed_face_index: int = LIVE_RECOMPUTE_SEED_FACE,
+    manual_path_points: np.ndarray | None = None,
+) -> tuple[WorkObjectModel, SurfaceSelection, SurfacePath, RobotHtmlSimulator]:
+    workobject = WorkObjectModel(WORKOBJECT_STL, xyzabc=np.asarray(workobject_xyzabc, dtype=float))
+    selector = SurfaceSelector(workobject)
+    face_indices = selector.connected_surface_faces(seed_face_index)
+    selection = SurfaceSelection(seed_face_index, face_indices)
+    surface_path = SurfacePath(workobject, selection, manual_points=manual_path_points)
+    simulator = RobotHtmlSimulator(robot_model, HTML_OUTPUT, workobject, surface_path)
+    return workobject, selection, surface_path, simulator
+
+
+def figure_payload(simulator: RobotHtmlSimulator) -> dict:
+    figure_json = json.loads(pio.to_json(simulator.figure(), validate=False))
+    figure_json["config"] = dict(scrollZoom=True, responsive=True, displaylogo=False)
+    return figure_json
+
+
+class LiveSimulationServer:
+    def __init__(
+        self,
+        robot_model: RobotModel,
+        output_path: Path,
+        seed_face_index: int,
+        host: str = LIVE_SERVER_HOST,
+        port: int = LIVE_SERVER_PORT,
+    ):
+        self.robot_model = robot_model
+        self.output_path = output_path.resolve()
+        self.seed_face_index = int(seed_face_index)
+        self.host = host
+        self.port = port
+        self.server: ThreadingHTTPServer | None = None
+
+    def serve(self) -> None:
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed_path = unquote(urlparse(self.path).path)
+                if parsed_path in ("", "/"):
+                    self.send_html(owner.output_path)
+                    return
+                requested = (SCRIPT_DIR / parsed_path.lstrip("/")).resolve()
+                if requested == owner.output_path or requested.is_file() and SCRIPT_DIR in requested.parents:
+                    self.send_file(requested)
+                    return
+                self.send_error(404, "File not found")
+
+            def do_POST(self) -> None:
+                if urlparse(self.path).path != "/compute":
+                    self.send_error(404, "Endpoint not found")
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(length)
+                    payload = json.loads(raw_body.decode("utf-8"))
+                    xyzabc = np.asarray(payload.get("xyzabc"), dtype=float)
+                    if xyzabc.shape != (6,):
+                        raise ValueError("xyzabc must contain six values: X, Y, Z, A, B, C.")
+                    raw_drawn_path = payload.get("drawn_path")
+                    manual_path_points = None
+                    if raw_drawn_path:
+                        manual_path_points = np.asarray(raw_drawn_path, dtype=float)
+                        if manual_path_points.ndim != 2 or manual_path_points.shape[1] != 3:
+                            raise ValueError("drawn_path must be a list of XYZ points.")
+                        if len(manual_path_points) < 2:
+                            raise ValueError("Draw at least two points before computing a robot path.")
+                    _workobject, selection, surface_path, simulator = build_simulation(
+                        owner.robot_model,
+                        xyzabc,
+                        owner.seed_face_index,
+                        manual_path_points,
+                    )
+                    response = dict(
+                        ok=True,
+                        figure=figure_payload(simulator),
+                        selected_faces=int(len(selection.face_indices)),
+                        path_frames=int(len(surface_path.frames)),
+                        animation_frames=int(simulator.animation_frames),
+                        path_source="drawn" if manual_path_points is not None else "scanline",
+                    )
+                    self.send_json(200, response)
+                except Exception as exc:
+                    self.send_json(500, dict(ok=False, error=str(exc)))
+
+            def send_html(self, path: Path) -> None:
+                self.send_file(path, content_type="text/html; charset=utf-8")
+
+            def send_file(self, path: Path, content_type: str | None = None) -> None:
+                data = path.read_bytes()
+                mime_type = content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", mime_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def send_json(self, status: int, payload: dict) -> None:
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer((self.host, self.port), Handler)
+        url = f"http://{self.host}:{self.port}/"
+        print(f"Live simulation server running at: {url}")
+        if AUTO_OPEN_HTML:
+            os.startfile(url)
+        try:
+            self.server.serve_forever()
+        except KeyboardInterrupt:
+            print("Live simulation server stopped.")
+
+
 def main() -> None:
     print(f"WCS XYZABC: {WCS_XYZABC}")
     print(f"Workobject XYZABC relative to WCS: {WORKOBJECT_XYZABC}")
@@ -1190,11 +1315,9 @@ def main() -> None:
     simulator = RobotHtmlSimulator(robot_model, HTML_OUTPUT, workobject, surface_path)
     output_path = simulator.write()
     print(f"HTML viewer written to: {output_path}")
-    if AUTO_OPEN_HTML:
-        simulator.open()
-    else:
-        print(f"Open the viewer manually: {output_path.resolve()}")
+    LiveSimulationServer(robot_model, output_path, selection.seed_face_index).serve()
 
 
 if __name__ == "__main__":
     main()
+

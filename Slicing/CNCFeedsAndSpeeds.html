@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CNC Feeds and Speeds</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f5f7f8;
+      --panel: #ffffff;
+      --ink: #182025;
+      --muted: #5e6b73;
+      --line: #d8e0e5;
+      --accent: #0f766e;
+      --accent-dark: #0b5c55;
+      --warn: #9a3412;
+      --blue: #2563eb;
+      --shadow: 0 14px 36px rgba(24, 32, 37, 0.09);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: Arial, Helvetica, sans-serif;
+    }
+
+    .app {
+      width: min(1260px, calc(100vw - 32px));
+      margin: 0 auto;
+      padding: 22px 0 28px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 26px;
+      font-weight: 760;
+      letter-spacing: 0;
+    }
+
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .unit-toggle {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+
+    .unit-toggle button,
+    .action-row button {
+      border: 0;
+      background: transparent;
+      color: var(--ink);
+      cursor: pointer;
+      font: inherit;
+      min-height: 38px;
+      padding: 0 14px;
+    }
+
+    .unit-toggle button.active {
+      background: var(--accent);
+      color: #fff;
+      font-weight: 700;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(360px, 1fr) minmax(360px, 0.9fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 15px 16px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 16px;
+      letter-spacing: 0;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      padding: 16px;
+    }
+
+    label {
+      display: grid;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #2c373d;
+    }
+
+    input,
+    select {
+      width: 100%;
+      min-height: 40px;
+      border: 1px solid #cbd5db;
+      border-radius: 6px;
+      background: #fff;
+      color: var(--ink);
+      font: inherit;
+      font-size: 14px;
+      padding: 8px 10px;
+    }
+
+    input:focus,
+    select:focus {
+      outline: 2px solid rgba(15, 118, 110, 0.25);
+      border-color: var(--accent);
+    }
+
+    .span-2 {
+      grid-column: 1 / -1;
+    }
+
+    .input-wrap {
+      position: relative;
+    }
+
+    .unit {
+      position: absolute;
+      right: 9px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--muted);
+      font-size: 12px;
+      pointer-events: none;
+    }
+
+    .input-wrap input {
+      padding-right: 68px;
+    }
+
+    .action-row {
+      display: flex;
+      gap: 8px;
+      padding: 0 16px 16px;
+    }
+
+    .action-row button {
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: #f8fafb;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .action-row button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .output-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+      padding: 16px;
+    }
+
+    .output {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      background: #fbfcfd;
+    }
+
+    .output-title {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+
+    .output-value {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 28px;
+      font-weight: 800;
+      line-height: 1;
+      min-height: 32px;
+    }
+
+    .output-unit {
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .formula-band {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      padding: 0 16px 16px;
+    }
+
+    .formula {
+      border-left: 3px solid var(--blue);
+      background: #eef5ff;
+      padding: 10px 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      color: #1f3346;
+      min-height: 56px;
+    }
+
+    .status {
+      min-height: 18px;
+      color: var(--warn);
+      font-size: 12px;
+      padding: 0 16px 16px;
+    }
+
+    @media (max-width: 860px) {
+      header,
+      main {
+        grid-template-columns: 1fr;
+      }
+
+      header {
+        align-items: stretch;
+        flex-direction: column;
+      }
+
+      .form-grid,
+      .formula-band {
+        grid-template-columns: 1fr;
+      }
+
+      .span-2 {
+        grid-column: auto;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div>
+        <h1>CNC Feeds and Speeds</h1>
+        <p class="subtitle">Tool, material, cut dimensions, spindle speed, feed rate, and material removal rate.</p>
+      </div>
+      <div class="unit-toggle" aria-label="Unit system">
+        <button type="button" class="active" data-unit-mode="metric">Metric</button>
+        <button type="button" data-unit-mode="imperial">Imperial</button>
+      </div>
+    </header>
+
+    <main>
+      <section>
+        <div class="section-head">
+          <h2>Inputs</h2>
+        </div>
+
+        <div class="form-grid">
+          <label class="span-2">
+            Workpiece Material
+            <select id="material"></select>
+          </label>
+
+          <label>
+            Tool Diameter
+            <span class="input-wrap">
+              <input id="toolDiameter" type="number" min="0" step="0.01">
+              <span class="unit" data-unit-for="length">mm</span>
+            </span>
+          </label>
+
+          <label>
+            Number of Flutes
+            <input id="flutes" type="number" min="1" step="1">
+          </label>
+
+          <label>
+            Cutting Speed
+            <span class="input-wrap">
+              <input id="cuttingSpeed" type="number" min="0" step="1">
+              <span class="unit" data-unit-for="speed">m/min</span>
+            </span>
+          </label>
+
+          <label>
+            Chip Load
+            <span class="input-wrap">
+              <input id="chipLoad" type="number" min="0" step="0.001">
+              <span class="unit" data-unit-for="chip">mm/tooth</span>
+            </span>
+          </label>
+
+          <label>
+            Axial Depth of Cut ap
+            <span class="input-wrap">
+              <input id="axialDepth" type="number" min="0" step="0.1">
+              <span class="unit" data-unit-for="length">mm</span>
+            </span>
+          </label>
+
+          <label>
+            Radial Depth of Cut ae
+            <span class="input-wrap">
+              <input id="radialDepth" type="number" min="0" step="0.1">
+              <span class="unit" data-unit-for="length">mm</span>
+            </span>
+          </label>
+        </div>
+
+        <div class="action-row">
+          <button type="button" class="primary" id="calculate">Calculate</button>
+          <button type="button" id="reset">Reset</button>
+        </div>
+
+        <div class="status" id="status"></div>
+      </section>
+
+      <section>
+        <div class="section-head">
+          <h2>Machine Outputs</h2>
+        </div>
+
+        <div class="output-grid">
+          <div class="output">
+            <div class="output-title">Spindle Speed</div>
+            <div class="output-value">
+              <span id="rpm">0</span>
+              <span class="output-unit">RPM</span>
+            </div>
+          </div>
+
+          <div class="output">
+            <div class="output-title">Feed Rate</div>
+            <div class="output-value">
+              <span id="feedRate">0</span>
+              <span class="output-unit" id="feedUnit">mm/min</span>
+            </div>
+          </div>
+
+          <div class="output">
+            <div class="output-title">Material Removal Rate</div>
+            <div class="output-value">
+              <span id="mrr">0</span>
+              <span class="output-unit" id="mrrUnit">mm3/min</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="formula-band">
+          <div class="formula" id="rpmFormula">RPM = (1000 x Vc) / (pi x D)</div>
+          <div class="formula">Feed = RPM x flutes x chip load</div>
+          <div class="formula">MRR = feed x ap x ae</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const materials = {
+      metric: [
+        { name: 'Aluminum', cuttingSpeed: 250, chipLoad: 0.05 },
+        { name: 'Mild Steel', cuttingSpeed: 90, chipLoad: 0.03 },
+        { name: 'Stainless Steel', cuttingSpeed: 55, chipLoad: 0.02 },
+        { name: 'Plastic', cuttingSpeed: 180, chipLoad: 0.08 },
+        { name: 'Wood', cuttingSpeed: 300, chipLoad: 0.12 },
+        { name: 'Custom', cuttingSpeed: 120, chipLoad: 0.04 }
+      ],
+      imperial: [
+        { name: 'Aluminum', cuttingSpeed: 820, chipLoad: 0.002 },
+        { name: 'Mild Steel', cuttingSpeed: 295, chipLoad: 0.0012 },
+        { name: 'Stainless Steel', cuttingSpeed: 180, chipLoad: 0.0008 },
+        { name: 'Plastic', cuttingSpeed: 590, chipLoad: 0.003 },
+        { name: 'Wood', cuttingSpeed: 985, chipLoad: 0.005 },
+        { name: 'Custom', cuttingSpeed: 400, chipLoad: 0.0015 }
+      ]
+    };
+
+    const defaults = {
+      metric: {
+        material: 'Aluminum',
+        toolDiameter: 10,
+        flutes: 2,
+        axialDepth: 4,
+        radialDepth: 2
+      },
+      imperial: {
+        material: 'Aluminum',
+        toolDiameter: 0.375,
+        flutes: 2,
+        axialDepth: 0.15,
+        radialDepth: 0.075
+      }
+    };
+
+    const state = {
+      unitMode: 'metric'
+    };
+
+    const els = {
+      material: document.getElementById('material'),
+      toolDiameter: document.getElementById('toolDiameter'),
+      flutes: document.getElementById('flutes'),
+      cuttingSpeed: document.getElementById('cuttingSpeed'),
+      chipLoad: document.getElementById('chipLoad'),
+      axialDepth: document.getElementById('axialDepth'),
+      radialDepth: document.getElementById('radialDepth'),
+      rpm: document.getElementById('rpm'),
+      feedRate: document.getElementById('feedRate'),
+      mrr: document.getElementById('mrr'),
+      feedUnit: document.getElementById('feedUnit'),
+      mrrUnit: document.getElementById('mrrUnit'),
+      rpmFormula: document.getElementById('rpmFormula'),
+      status: document.getElementById('status')
+    };
+
+    function setUnitMode(mode) {
+      state.unitMode = mode;
+      document.querySelectorAll('[data-unit-mode]').forEach((button) => {
+        button.classList.toggle('active', button.dataset.unitMode === mode);
+      });
+      populateMaterials();
+      applyDefaults();
+      updateUnitLabels();
+      calculate();
+    }
+
+    function populateMaterials() {
+      els.material.innerHTML = '';
+      materials[state.unitMode].forEach((material) => {
+        const option = document.createElement('option');
+        option.value = material.name;
+        option.textContent = material.name;
+        els.material.appendChild(option);
+      });
+    }
+
+    function applyDefaults() {
+      const preset = defaults[state.unitMode];
+      els.material.value = preset.material;
+      els.toolDiameter.value = preset.toolDiameter;
+      els.flutes.value = preset.flutes;
+      els.axialDepth.value = preset.axialDepth;
+      els.radialDepth.value = preset.radialDepth;
+      applyMaterialPreset();
+    }
+
+    function applyMaterialPreset() {
+      const material = materials[state.unitMode].find((item) => item.name === els.material.value);
+      if (!material) {
+        return;
+      }
+      els.cuttingSpeed.value = material.cuttingSpeed;
+      els.chipLoad.value = material.chipLoad;
+      calculate();
+    }
+
+    function updateUnitLabels() {
+      const metric = state.unitMode === 'metric';
+      document.querySelectorAll('[data-unit-for="length"]').forEach((el) => {
+        el.textContent = metric ? 'mm' : 'in';
+      });
+      document.querySelector('[data-unit-for="speed"]').textContent = metric ? 'm/min' : 'SFM';
+      document.querySelector('[data-unit-for="chip"]').textContent = metric ? 'mm/tooth' : 'IPT';
+      els.feedUnit.textContent = metric ? 'mm/min' : 'IPM';
+      els.mrrUnit.textContent = metric ? 'mm3/min' : 'in3/min';
+      els.rpmFormula.textContent = metric ? 'RPM = (1000 x Vc) / (pi x D)' : 'RPM = (12 x SFM) / (pi x D)';
+    }
+
+    function numericValue(input) {
+      return Number(input.value);
+    }
+
+    function calculate() {
+      const diameter = numericValue(els.toolDiameter);
+      const flutes = numericValue(els.flutes);
+      const speed = numericValue(els.cuttingSpeed);
+      const chip = numericValue(els.chipLoad);
+      const ap = numericValue(els.axialDepth);
+      const ae = numericValue(els.radialDepth);
+
+      const values = [diameter, flutes, speed, chip, ap, ae];
+      if (values.some((value) => !Number.isFinite(value) || value <= 0)) {
+        els.status.textContent = 'All numeric inputs must be greater than zero.';
+        setOutputs(0, 0, 0);
+        return;
+      }
+
+      const rpm = state.unitMode === 'metric'
+        ? (1000 * speed) / (Math.PI * diameter)
+        : (12 * speed) / (Math.PI * diameter);
+      const feed = rpm * flutes * chip;
+      const mrr = feed * ap * ae;
+
+      els.status.textContent = '';
+      setOutputs(rpm, feed, mrr);
+    }
+
+    function setOutputs(rpm, feed, mrr) {
+      els.rpm.textContent = formatNumber(rpm, 0);
+      els.feedRate.textContent = formatNumber(feed, state.unitMode === 'metric' ? 0 : 2);
+      els.mrr.textContent = formatNumber(mrr, state.unitMode === 'metric' ? 0 : 3);
+    }
+
+    function formatNumber(value, decimals) {
+      return Number(value).toLocaleString(undefined, {
+        maximumFractionDigits: decimals,
+        minimumFractionDigits: decimals
+      });
+    }
+
+    document.querySelectorAll('[data-unit-mode]').forEach((button) => {
+      button.addEventListener('click', () => setUnitMode(button.dataset.unitMode));
+    });
+
+    els.material.addEventListener('change', applyMaterialPreset);
+    document.getElementById('calculate').addEventListener('click', calculate);
+    document.getElementById('reset').addEventListener('click', applyDefaults);
+    [els.toolDiameter, els.flutes, els.cuttingSpeed, els.chipLoad, els.axialDepth, els.radialDepth].forEach((input) => {
+      input.addEventListener('input', calculate);
+    });
+
+    setUnitMode('metric');
+  </script>
+</body>
+</html>

@@ -1,0 +1,48 @@
+<?xml version="1.0"?>
+<robot name="welding_torch" xmlns:xacro="http://ros.org">
+
+  <!-- ================================================= -->
+  <!-- Link: The Welding Torch Body                      -->
+  <!-- ================================================= -->
+  <link name="torch_link">
+    <!-- Visual representation (STL, DAE, or basic primitives) -->
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="package://your_robot_support/meshes/torch.stl"/>
+      </geometry>
+      <material name="torch_grey">
+        <color rgba="0.5 0.5 0.5 1"/>
+      </material>
+    </visual>
+
+    <!-- Collision geometry (Simplified for faster processing) -->
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <cylinder length="0.2" radius="0.025"/>
+      </geometry>
+    </collision>
+
+    <!-- Approximate Inertial properties -->
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="1.5"/>
+      <inertia ixx="0.01" ixy="0.0" ixz="0.0" 
+               iyy="0.01" iyz="0.0" 
+               izz="0.005"/>
+    </inertial>
+  </link>
+
+  <!-- ================================================= -->
+  <!-- Joint: Attaching Torch to the Robot               -->
+  <!-- ================================================= -->
+  <!-- This joint fixes the torch rigidly to the robot's flange. -->
+  <!-- (Replace 'tool0' with the exact name of your robot's mounting flange) -->
+  <joint name="torch_mount_joint" type="fixed">
+    <parent link="tool0"/>
+    <child link="torch_link"/>
+    <origin xyz="0 0 0.1" rpy="0 0 0"/>
+  </joint>
+
+</robot>
