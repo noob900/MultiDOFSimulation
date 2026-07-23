@@ -253,9 +253,82 @@
       padding: 0 16px 16px;
     }
 
+    .sim-section {
+      margin-top: 16px;
+    }
+
+    .sim-layout {
+      display: grid;
+      grid-template-columns: minmax(360px, 0.8fr) minmax(420px, 1.2fr);
+      gap: 16px;
+      padding: 16px;
+    }
+
+    .pose-panel {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fbfcfd;
+      padding: 12px;
+    }
+
+    .pose-title {
+      margin: 0 0 10px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 800;
+      text-transform: uppercase;
+    }
+
+    .pose-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .pose-grid label {
+      font-size: 11px;
+    }
+
+    .sim-controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 12px;
+    }
+
+    .canvas-wrap {
+      min-height: 458px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #f9fbfc;
+      overflow: hidden;
+      position: relative;
+    }
+
+    canvas {
+      width: 100%;
+      height: 458px;
+      display: block;
+    }
+
+    .canvas-readout {
+      position: absolute;
+      left: 10px;
+      bottom: 10px;
+      min-width: 220px;
+      border: 1px solid rgba(24, 32, 37, 0.12);
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.9);
+      padding: 8px 10px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
     @media (max-width: 860px) {
       header,
-      main {
+      main,
+      .sim-layout {
         grid-template-columns: 1fr;
       }
 
@@ -271,6 +344,11 @@
 
       .span-2 {
         grid-column: auto;
+      }
+
+      .pose-grid,
+      .sim-controls {
+        grid-template-columns: 1fr 1fr;
       }
     }
   </style>
@@ -392,6 +470,62 @@
         </div>
       </section>
     </main>
+
+    <section class="sim-section">
+      <div class="section-head">
+        <h2>6-Axis Toolpath Simulation</h2>
+      </div>
+
+      <div class="sim-layout">
+        <div>
+          <div class="pose-panel">
+            <p class="pose-title">Start Pose XYZABC</p>
+            <div class="pose-grid">
+              <label>X <span class="input-wrap"><input id="startX" type="number" step="1"><span class="unit" data-unit-for="length">mm</span></span></label>
+              <label>Y <span class="input-wrap"><input id="startY" type="number" step="1"><span class="unit" data-unit-for="length">mm</span></span></label>
+              <label>Z <span class="input-wrap"><input id="startZ" type="number" step="1"><span class="unit" data-unit-for="length">mm</span></span></label>
+              <label>A <span class="input-wrap"><input id="startA" type="number" step="1"><span class="unit">deg</span></span></label>
+              <label>B <span class="input-wrap"><input id="startB" type="number" step="1"><span class="unit">deg</span></span></label>
+              <label>C <span class="input-wrap"><input id="startC" type="number" step="1"><span class="unit">deg</span></span></label>
+            </div>
+          </div>
+
+          <div class="pose-panel" style="margin-top:12px;">
+            <p class="pose-title">End Pose XYZABC</p>
+            <div class="pose-grid">
+              <label>X <span class="input-wrap"><input id="endX" type="number" step="1"><span class="unit" data-unit-for="length">mm</span></span></label>
+              <label>Y <span class="input-wrap"><input id="endY" type="number" step="1"><span class="unit" data-unit-for="length">mm</span></span></label>
+              <label>Z <span class="input-wrap"><input id="endZ" type="number" step="1"><span class="unit" data-unit-for="length">mm</span></span></label>
+              <label>A <span class="input-wrap"><input id="endA" type="number" step="1"><span class="unit">deg</span></span></label>
+              <label>B <span class="input-wrap"><input id="endB" type="number" step="1"><span class="unit">deg</span></span></label>
+              <label>C <span class="input-wrap"><input id="endC" type="number" step="1"><span class="unit">deg</span></span></label>
+            </div>
+          </div>
+
+          <div class="sim-controls">
+            <label>
+              Interpolation Steps
+              <input id="pathSteps" type="number" min="2" step="1">
+            </label>
+            <label>
+              Show Every Nth Frame
+              <input id="frameEvery" type="number" min="1" step="1">
+            </label>
+          </div>
+
+          <div class="action-row" style="padding:12px 0 0;">
+            <button type="button" class="primary" id="simulatePath">Simulate</button>
+            <button type="button" id="playPath">Play</button>
+            <button type="button" id="resetPath">Reset Path</button>
+          </div>
+        </div>
+
+        <div class="canvas-wrap">
+          <canvas id="toolpathCanvas" width="900" height="520"></canvas>
+          <div class="canvas-readout" id="pathReadout">6-axis path preview ready.</div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <script>
@@ -420,19 +554,26 @@
         toolDiameter: 10,
         flutes: 2,
         axialDepth: 4,
-        radialDepth: 2
+        radialDepth: 2,
+        startPose: [0, 0, 25, 0, 0, 0],
+        endPose: [120, 70, 25, 20, 35, -25]
       },
       imperial: {
         material: 'Aluminum',
         toolDiameter: 0.375,
         flutes: 2,
         axialDepth: 0.15,
-        radialDepth: 0.075
+        radialDepth: 0.075,
+        startPose: [0, 0, 1, 0, 0, 0],
+        endPose: [4.5, 2.75, 1, 20, 35, -25]
       }
     };
 
     const state = {
-      unitMode: 'metric'
+      unitMode: 'metric',
+      toolpath: [],
+      playIndex: 0,
+      playTimer: null
     };
 
     const els = {
@@ -449,8 +590,17 @@
       feedUnit: document.getElementById('feedUnit'),
       mrrUnit: document.getElementById('mrrUnit'),
       rpmFormula: document.getElementById('rpmFormula'),
-      status: document.getElementById('status')
+      status: document.getElementById('status'),
+      canvas: document.getElementById('toolpathCanvas'),
+      pathReadout: document.getElementById('pathReadout'),
+      pathSteps: document.getElementById('pathSteps'),
+      frameEvery: document.getElementById('frameEvery')
     };
+
+    const poseIds = ['X', 'Y', 'Z', 'A', 'B', 'C'];
+    const startPoseInputs = poseIds.map((axis) => document.getElementById(`start${axis}`));
+    const endPoseInputs = poseIds.map((axis) => document.getElementById(`end${axis}`));
+    const ctx = els.canvas.getContext('2d');
 
     function setUnitMode(mode) {
       state.unitMode = mode;
@@ -480,7 +630,12 @@
       els.flutes.value = preset.flutes;
       els.axialDepth.value = preset.axialDepth;
       els.radialDepth.value = preset.radialDepth;
+      setPoseInputs(startPoseInputs, preset.startPose);
+      setPoseInputs(endPoseInputs, preset.endPose);
+      els.pathSteps.value = 40;
+      els.frameEvery.value = 5;
       applyMaterialPreset();
+      simulateToolpath();
     }
 
     function applyMaterialPreset() {
@@ -503,6 +658,12 @@
       els.feedUnit.textContent = metric ? 'mm/min' : 'IPM';
       els.mrrUnit.textContent = metric ? 'mm3/min' : 'in3/min';
       els.rpmFormula.textContent = metric ? 'RPM = (1000 x Vc) / (pi x D)' : 'RPM = (12 x SFM) / (pi x D)';
+    }
+
+    function setPoseInputs(inputs, values) {
+      inputs.forEach((input, index) => {
+        input.value = values[index];
+      });
     }
 
     function numericValue(input) {
@@ -547,6 +708,213 @@
       });
     }
 
+    function readPose(inputs) {
+      const pose = inputs.map((input) => Number(input.value));
+      if (pose.some((value) => !Number.isFinite(value))) {
+        return null;
+      }
+      return pose;
+    }
+
+    function simulateToolpath() {
+      const start = readPose(startPoseInputs);
+      const end = readPose(endPoseInputs);
+      const steps = Math.max(2, Math.round(Number(els.pathSteps.value)));
+      if (!start || !end || !Number.isFinite(steps)) {
+        els.pathReadout.textContent = 'Enter valid XYZABC start and end poses.';
+        return;
+      }
+      els.pathSteps.value = steps;
+      state.toolpath = [];
+      for (let index = 0; index < steps; index++) {
+        const t = steps === 1 ? 0 : index / (steps - 1);
+        const pose = start.map((value, axis) => value * (1 - t) + end[axis] * t);
+        state.toolpath.push({
+          pose,
+          rotation: abcRotation(pose[3], pose[4], pose[5])
+        });
+      }
+      state.playIndex = 0;
+      drawToolpath();
+    }
+
+    function abcRotation(aDeg, bDeg, cDeg) {
+      const a = radians(aDeg);
+      const b = radians(bDeg);
+      const c = radians(cDeg);
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const cb = Math.cos(b);
+      const sb = Math.sin(b);
+      const cc = Math.cos(c);
+      const sc = Math.sin(c);
+      return [
+        [ca * cb, ca * sb * sc - sa * cc, ca * sb * cc + sa * sc],
+        [sa * cb, sa * sb * sc + ca * cc, sa * sb * cc - ca * sc],
+        [-sb, cb * sc, cb * cc]
+      ];
+    }
+
+    function radians(value) {
+      return value * Math.PI / 180;
+    }
+
+    function project(point, bounds, scale) {
+      const centerX = (bounds.minX + bounds.maxX) * 0.5;
+      const centerY = (bounds.minY + bounds.maxY) * 0.5;
+      const centerZ = (bounds.minZ + bounds.maxZ) * 0.5;
+      const x = (point[0] - centerX) * scale;
+      const y = (point[1] - centerY) * scale;
+      const z = (point[2] - centerZ) * scale;
+      return {
+        x: els.canvas.width * 0.5 + (x - y) * 0.78,
+        y: els.canvas.height * 0.54 + (x + y) * 0.32 - z * 0.86
+      };
+    }
+
+    function pathBounds() {
+      const positions = state.toolpath.map((frame) => frame.pose.slice(0, 3));
+      const xs = positions.map((point) => point[0]);
+      const ys = positions.map((point) => point[1]);
+      const zs = positions.map((point) => point[2]);
+      return {
+        minX: Math.min(...xs),
+        maxX: Math.max(...xs),
+        minY: Math.min(...ys),
+        maxY: Math.max(...ys),
+        minZ: Math.min(...zs),
+        maxZ: Math.max(...zs)
+      };
+    }
+
+    function drawToolpath() {
+      ctx.clearRect(0, 0, els.canvas.width, els.canvas.height);
+      drawGrid();
+      if (state.toolpath.length === 0) {
+        return;
+      }
+
+      const bounds = pathBounds();
+      const span = Math.max(
+        bounds.maxX - bounds.minX,
+        bounds.maxY - bounds.minY,
+        bounds.maxZ - bounds.minZ,
+        1
+      );
+      const scale = Math.min(els.canvas.width, els.canvas.height) / (span * 2.2);
+      const projected = state.toolpath.map((frame) => project(frame.pose.slice(0, 3), bounds, scale));
+
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#0f766e';
+      ctx.beginPath();
+      projected.forEach((point, index) => {
+        if (index === 0) {
+          ctx.moveTo(point.x, point.y);
+        } else {
+          ctx.lineTo(point.x, point.y);
+        }
+      });
+      ctx.stroke();
+
+      drawFrames(bounds, scale);
+      drawToolMarker(projected[state.playIndex], state.toolpath[state.playIndex]);
+      updatePathReadout();
+    }
+
+    function drawGrid() {
+      ctx.fillStyle = '#f9fbfc';
+      ctx.fillRect(0, 0, els.canvas.width, els.canvas.height);
+      ctx.strokeStyle = '#e2e8ec';
+      ctx.lineWidth = 1;
+      for (let x = 40; x < els.canvas.width; x += 40) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, els.canvas.height);
+        ctx.stroke();
+      }
+      for (let y = 40; y < els.canvas.height; y += 40) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(els.canvas.width, y);
+        ctx.stroke();
+      }
+    }
+
+    function drawFrames(bounds, scale) {
+      const every = Math.max(1, Math.round(Number(els.frameEvery.value)));
+      els.frameEvery.value = every;
+      const axisLength = Math.max(16, Math.min(48, scale * 0.25));
+      state.toolpath.forEach((frame, index) => {
+        if (index % every !== 0 && index !== state.toolpath.length - 1) {
+          return;
+        }
+        const origin = frame.pose.slice(0, 3);
+        drawAxis(origin, [frame.rotation[0][0], frame.rotation[1][0], frame.rotation[2][0]], axisLength, bounds, scale, '#dc2626');
+        drawAxis(origin, [frame.rotation[0][1], frame.rotation[1][1], frame.rotation[2][1]], axisLength, bounds, scale, '#16a34a');
+        drawAxis(origin, [frame.rotation[0][2], frame.rotation[1][2], frame.rotation[2][2]], axisLength, bounds, scale, '#2563eb');
+      });
+    }
+
+    function drawAxis(origin, direction, length, bounds, scale, color) {
+      const start = project(origin, bounds, scale);
+      const endPoint = [
+        origin[0] + direction[0] * length,
+        origin[1] + direction[1] * length,
+        origin[2] + direction[2] * length
+      ];
+      const end = project(endPoint, bounds, scale);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(start.x, start.y);
+      ctx.lineTo(end.x, end.y);
+      ctx.stroke();
+    }
+
+    function drawToolMarker(point, frame) {
+      if (!point || !frame) {
+        return;
+      }
+      ctx.fillStyle = '#111827';
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    function updatePathReadout() {
+      const frame = state.toolpath[state.playIndex];
+      if (!frame) {
+        els.pathReadout.textContent = '6-axis path preview ready.';
+        return;
+      }
+      const unit = state.unitMode === 'metric' ? 'mm' : 'in';
+      const pose = frame.pose;
+      els.pathReadout.innerHTML =
+        `Frame ${state.playIndex + 1} / ${state.toolpath.length}<br>` +
+        `XYZ: ${pose[0].toFixed(2)}, ${pose[1].toFixed(2)}, ${pose[2].toFixed(2)} ${unit}<br>` +
+        `ABC: ${pose[3].toFixed(1)}, ${pose[4].toFixed(1)}, ${pose[5].toFixed(1)} deg`;
+    }
+
+    function playToolpath() {
+      if (state.toolpath.length === 0) {
+        simulateToolpath();
+      }
+      if (state.playTimer) {
+        clearInterval(state.playTimer);
+        state.playTimer = null;
+        document.getElementById('playPath').textContent = 'Play';
+        return;
+      }
+      document.getElementById('playPath').textContent = 'Pause';
+      state.playTimer = setInterval(() => {
+        state.playIndex = (state.playIndex + 1) % state.toolpath.length;
+        drawToolpath();
+      }, 120);
+    }
+
     document.querySelectorAll('[data-unit-mode]').forEach((button) => {
       button.addEventListener('click', () => setUnitMode(button.dataset.unitMode));
     });
@@ -554,8 +922,20 @@
     els.material.addEventListener('change', applyMaterialPreset);
     document.getElementById('calculate').addEventListener('click', calculate);
     document.getElementById('reset').addEventListener('click', applyDefaults);
+    document.getElementById('simulatePath').addEventListener('click', simulateToolpath);
+    document.getElementById('playPath').addEventListener('click', playToolpath);
+    document.getElementById('resetPath').addEventListener('click', () => {
+      setPoseInputs(startPoseInputs, defaults[state.unitMode].startPose);
+      setPoseInputs(endPoseInputs, defaults[state.unitMode].endPose);
+      els.pathSteps.value = 40;
+      els.frameEvery.value = 5;
+      simulateToolpath();
+    });
     [els.toolDiameter, els.flutes, els.cuttingSpeed, els.chipLoad, els.axialDepth, els.radialDepth].forEach((input) => {
       input.addEventListener('input', calculate);
+    });
+    [...startPoseInputs, ...endPoseInputs, els.pathSteps, els.frameEvery].forEach((input) => {
+      input.addEventListener('input', simulateToolpath);
     });
 
     setUnitMode('metric');
