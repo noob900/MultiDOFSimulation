@@ -1,6 +1,6 @@
 # Mesh Visualizer Guide
 
-This README explains `meshvisual.py`: what the script is for, how the data moves through it, and what each function does.
+This README explains `experiments/meshvisual.py`: what the script is for, how the data moves through it, and what each function does.
 
 The short version: the script loads a 3D mesh, slices it into horizontal layers, finds the outer contour of each layer, estimates surface normals, smooths those contours into toolpaths, converts points and normals into 6-DOF robot-style data, and displays everything in PyVista.
 
@@ -9,13 +9,13 @@ The short version: the script loads a 3D mesh, slices it into horizontal layers,
 From the repository root:
 
 ```bash
-.\.venv\Scripts\python.exe Slicing\meshvisual.py
+.\.venv\Scripts\python.exe Slicing\experiments\meshvisual.py
 ```
 
 The file currently loads:
 
 ```python
-Slicing\15778_NoveltyBust_EgyptianPharaoh_V1_NEW.obj
+Slicing\assets\workpieces\Ramp.stl
 ```
 
 Change the `mesh_path` value in `main()` if you want to visualize another mesh.
@@ -463,7 +463,7 @@ mean: only run `main()` when this file is executed directly. If another file imp
 Edit this line in `main()`:
 
 ```python
-mesh_path=r"C:\Users\shish\C-\Slicing\15778_NoveltyBust_EgyptianPharaoh_V1_NEW.obj"
+mesh_path=str(SLICING_DIR / "assets" / "workpieces" / "Ramp.stl")
 ```
 
 ### Change slice density
@@ -503,7 +503,7 @@ Lower values make the viewer less cluttered.
 Use the virtual environment:
 
 ```bash
-.\.venv\Scripts\python.exe Slicing\meshvisual.py
+.\.venv\Scripts\python.exe Slicing\experiments\meshvisual.py
 ```
 
 ### Red fallback paths appear
@@ -522,19 +522,25 @@ Try reducing:
 - `POINTS_PER_LAYER`
 - `MAX_FRAME_PREVIEW_COUNT`
 
-## `Robot6DOFPathplanning.py` Variables
+## `robot_path_planner/Robot6DOFPathplanning.py` Variables
 
-This section explains the main variables at the top of `Robot6DOFPathplanning.py`.
+This section explains the main variables at the top of
+`robot_path_planner/Robot6DOFPathplanning.py`.
 
 ### File And Path Settings
 
-`SCRIPT_DIR` = Absolute path to the `Slicing/` folder.
+`PACKAGE_DIR` = Absolute path to the `Slicing/robot_path_planner/` folder.
+
+`SLICING_DIR` = Absolute path to the `Slicing/` folder.
+
+`OUTPUT_DIR` = Folder for generated simulation files.
 
 `ROBOT_URDF` = Path to the KUKA KR10 URDF robot model.
 
 `HTML_OUTPUT` = Output path for the generated interactive Plotly HTML simulation.
 
-`WORKOBJECT_STL` = STL file used as the workpiece/workobject. Currently `Ramp.stl`.
+`WORKOBJECT_STL` = STL file used as the workpiece/workobject. Currently
+`assets/workpieces/Ramp.stl`.
 
 ### World, Robot, And Workobject Pose
 
@@ -576,13 +582,32 @@ This section explains the main variables at the top of `Robot6DOFPathplanning.py
 
 ### Tool, Flange, And TCP Frames
 
-`END_EFFECTOR_LINK` = Robot link used as the IK end-effector.
+`FLANGE_LINK` = Physical robot flange link.
 
-`FLANGE_XYZABC_FROM_URDF` = Working flange pose relative to the URDF flange frame: X/Y/Z offset in millimeters followed by A/B/C Euler angles in degrees.
+`TOOL_MOUNT_LINK` = KUKA `tool0` mounting frame used by the Fronius torch.
 
-`TCP_XYZABC_FROM_FLANGE` = TCP pose relative to the flange: X/Y/Z offset in millimeters followed by A/B/C Euler angles in degrees.
+`TOOL_LINK` = Fronius MTB500i visual tool link.
+
+`END_EFFECTOR_LINK` = Explicit `welding_tcp` link at the wire tip.
+
+`IK_END_LINK` = Actuated-chain link used to solve IK before applying the fixed tool transform.
+
+`TORCH_WIRE_AXIS_FROM_TOOL_MOUNT_DEG` = Measured Fronius nozzle direction
+relative to its mounting frame.
+
+`TCP_XYZABC_FROM_TOOL_MOUNT` = Wire-tip TCP pose relative to `tool0`. Its
+orientation keeps TCP Z world-up while the physical torch nozzle leans 60
+degrees toward TCP +X.
 
 `TCP_XYZABC_FROM_PATH` = TCP pose relative to each generated path frame: X/Y/Z offset in millimeters followed by A/B/C Euler angles in degrees.
+
+`WORLD_UP_AXIS` = Positive table-normal direction used for TCP Z.
+
+`ROBOT_BASE_ORIGIN_MM` = Robot origin used to make TCP X point radially away
+from the robot.
+
+`TORCH_ANGLE_FROM_SURFACE_NORMAL_DEG` = Physical nozzle angle from the
+world-up surface normal.
 
 `TOOL_STANDOFF_MM` = Distance the TCP target is offset away from the selected surface.
 

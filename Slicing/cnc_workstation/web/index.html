@@ -1,0 +1,588 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KR10 Robot Workcell</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>KR10 Robot Workcell</h1>
+        <p id="brandSubtitle">Machining parameters, 6-axis programming, inverse kinematics, and robot playback</p>
+      </div>
+
+      <div class="topbar-actions">
+        <label class="mode-select">
+          <span>Operation</span>
+          <select id="operationMode">
+            <option value="machining">Machining</option>
+            <option value="welding">Welding</option>
+          </select>
+        </label>
+        <div class="status-group">
+          <div class="status-pill" id="serverStatus">
+            <span class="status-dot"></span>
+            <span id="serverStatusText">Checking robot server</span>
+          </div>
+          <div class="status-pill" id="activeToolLabel">
+            KUKA KR10 R1100 sixx + Machining cutter
+          </div>
+        </div>
+        <div class="unit-toggle" aria-label="Unit system">
+          <button type="button" class="active" data-unit-mode="metric">Metric</button>
+          <button type="button" data-unit-mode="imperial">Imperial</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="page-content">
+      <div class="engineering-grid">
+        <section class="panel" data-mode-panel="machining" aria-labelledby="machiningInputsTitle">
+          <div class="panel-head">
+            <h2 id="machiningInputsTitle">Machining Parameters</h2>
+            <span class="panel-head-note">Tool and material data</span>
+          </div>
+
+          <div class="input-grid">
+            <label class="span-2">
+              Workpiece Material
+              <select id="material"></select>
+            </label>
+
+            <label>
+              Tool Type
+              <select id="toolType">
+                <option value="auto">Automatic</option>
+                <option value="flat_end_mill">Flat End Mill</option>
+                <option value="ball_nose">Ball-Nose End Mill</option>
+                <option value="twist_drill">Twist Drill</option>
+                <option value="v_bit">V-Bit / Engraver</option>
+              </select>
+            </label>
+
+            <label>
+              Tool Diameter
+              <span class="input-with-unit">
+                <input id="toolDiameter" type="number" min="0" step="0.01">
+                <span class="unit-label" data-unit-for="length">mm</span>
+              </span>
+            </label>
+
+            <label>
+              Number of Flutes
+              <input id="flutes" type="number" min="1" step="1">
+            </label>
+
+            <label>
+              Cutting Speed
+              <span class="input-with-unit">
+                <input id="cuttingSpeed" type="number" min="0" step="1">
+                <span class="unit-label" id="speedUnit">m/min</span>
+              </span>
+            </label>
+
+            <label>
+              Chip Load
+              <span class="input-with-unit">
+                <input id="chipLoad" type="number" min="0" step="0.001">
+                <span class="unit-label" id="chipUnit">mm/tooth</span>
+              </span>
+            </label>
+
+            <label>
+              Axial Depth ap
+              <span class="input-with-unit">
+                <input id="axialDepth" type="number" min="0" step="0.1">
+                <span class="unit-label" data-unit-for="length">mm</span>
+              </span>
+            </label>
+
+            <label>
+              Radial Depth ae
+              <span class="input-with-unit">
+                <input id="radialDepth" type="number" min="0" step="0.1">
+                <span class="unit-label" data-unit-for="length">mm</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="button-row">
+            <button type="button" class="button primary" id="calculate">Calculate</button>
+            <button type="button" class="button" id="resetCalculator">Reset Inputs</button>
+          </div>
+          <div class="calc-status" id="calcStatus"></div>
+        </section>
+
+        <section class="panel" data-mode-panel="machining" aria-labelledby="machineOutputsTitle">
+          <div class="panel-head">
+            <h2 id="machineOutputsTitle">Machine Outputs</h2>
+            <span class="panel-head-note">Calculated cutting data</span>
+          </div>
+
+          <div class="output-strip">
+            <div class="output">
+              <div class="output-name">Spindle Speed</div>
+              <div class="output-reading">
+                <span class="output-value" id="rpm">0</span>
+                <span class="output-unit">RPM</span>
+              </div>
+            </div>
+            <div class="output">
+              <div class="output-name">Feed Rate</div>
+              <div class="output-reading">
+                <span class="output-value" id="feedRate">0</span>
+                <span class="output-unit" id="feedUnit">mm/min</span>
+              </div>
+            </div>
+            <div class="output">
+              <div class="output-name">Material Removal Rate</div>
+              <div class="output-reading">
+                <span class="output-value" id="mrr">0</span>
+                <span class="output-unit" id="mrrUnit">mm3/min</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="formula-row">
+            <div class="formula" id="rpmFormula">RPM = (1000 x Vc) / (pi x D)</div>
+            <div class="formula">Feed = RPM x flutes x chip load</div>
+            <div class="formula">MRR = feed x ap x ae</div>
+          </div>
+        </section>
+
+        <section class="panel" data-mode-panel="welding" aria-labelledby="weldingInputsTitle" hidden>
+          <div class="panel-head">
+            <h2 id="weldingInputsTitle">Welding Parameters</h2>
+            <span class="panel-head-note">Process, wire, gas, and travel data</span>
+          </div>
+
+          <div class="input-grid">
+            <label>
+              Welding Process
+              <select id="weldingProcess">
+                <option value="gmaw">MIG / MAG (GMAW)</option>
+                <option value="gtaw">TIG (GTAW)</option>
+                <option value="laser">Laser Welding</option>
+              </select>
+            </label>
+            <label>
+              Base Material
+              <select id="weldingMaterial">
+                <option value="steel">Carbon Steel</option>
+                <option value="stainless">Stainless Steel</option>
+                <option value="aluminum">Aluminum</option>
+              </select>
+            </label>
+            <label>
+              Wire Diameter
+              <span class="input-with-unit">
+                <input id="wireDiameter" type="number" min="0.1" step="0.1">
+                <span class="unit-label" data-unit-for="length">mm</span>
+              </span>
+            </label>
+            <label>
+              Wire Feed Speed
+              <span class="input-with-unit">
+                <input id="wireFeedSpeed" type="number" min="0" step="0.1">
+                <span class="unit-label" id="wireFeedUnit">m/min</span>
+              </span>
+            </label>
+            <label>
+              Travel Speed
+              <span class="input-with-unit">
+                <input id="weldTravelSpeed" type="number" min="0" step="1">
+                <span class="unit-label" id="weldTravelUnit">mm/min</span>
+              </span>
+            </label>
+            <label>
+              Voltage
+              <span class="input-with-unit">
+                <input id="weldVoltage" type="number" min="0" step="0.1">
+                <span class="unit-label">V</span>
+              </span>
+            </label>
+            <label>
+              Current
+              <span class="input-with-unit">
+                <input id="weldCurrent" type="number" min="0" step="1">
+                <span class="unit-label">A</span>
+              </span>
+            </label>
+            <label>
+              Shielding Gas
+              <select id="shieldingGas">
+                <option>Ar / CO2 82/18</option>
+                <option>Argon</option>
+                <option>CO2</option>
+                <option>Ar / He</option>
+              </select>
+            </label>
+            <label>
+              Gas Flow
+              <span class="input-with-unit">
+                <input id="gasFlow" type="number" min="0" step="0.5">
+                <span class="unit-label">L/min</span>
+              </span>
+            </label>
+          </div>
+
+          <div class="button-row">
+            <button type="button" class="button primary" id="calculateWelding">Calculate</button>
+            <button type="button" class="button" id="resetWelding">Reset Inputs</button>
+          </div>
+          <div class="calc-status" id="weldingCalcStatus"></div>
+        </section>
+
+        <section class="panel" data-mode-panel="welding" aria-labelledby="weldingOutputsTitle" hidden>
+          <div class="panel-head">
+            <h2 id="weldingOutputsTitle">Welding Outputs</h2>
+            <span class="panel-head-note">Calculated process data</span>
+          </div>
+
+          <div class="output-strip">
+            <div class="output">
+              <div class="output-name">Arc Power</div>
+              <div class="output-reading">
+                <span class="output-value" id="arcPower">0</span>
+                <span class="output-unit">kW</span>
+              </div>
+            </div>
+            <div class="output">
+              <div class="output-name">Heat Input</div>
+              <div class="output-reading">
+                <span class="output-value" id="heatInput">0</span>
+                <span class="output-unit">kJ/mm</span>
+              </div>
+            </div>
+            <div class="output">
+              <div class="output-name">Deposition Rate</div>
+              <div class="output-reading">
+                <span class="output-value" id="depositionRate">0</span>
+                <span class="output-unit">kg/h</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="formula-row">
+            <div class="formula">Arc power = voltage x current</div>
+            <div class="formula">Heat input includes process efficiency and travel speed</div>
+            <div class="formula">Deposition uses wire area, feed speed, and material density</div>
+          </div>
+        </section>
+      </div>
+
+      <section class="workcell" aria-labelledby="workcellTitle">
+        <div class="workcell-head">
+          <div class="workcell-title">
+            <h2 id="workcellTitle">Robot Machining Cell</h2>
+            <p>Edit the operation, compute IK, inspect the toolpath, and simulate the real robot</p>
+          </div>
+          <div class="status-group">
+            <div class="status-pill">
+              <span class="status-dot warning" id="workcellStateDot"></span>
+              <span>6-axis program</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="workcell-main">
+          <aside class="program-sidebar" aria-label="Robot program editor">
+            <details class="editor-section" open>
+              <summary>Operation</summary>
+              <div class="editor-body">
+                <div class="compact-grid">
+                  <label class="span-2">
+                    Operation / Toolpath
+                    <select id="pathType">
+                      <option value="raster">Raster Surface</option>
+                      <option value="line">Linear 6-Axis</option>
+                      <option value="rectangle">Rectangle Contour</option>
+                      <option value="helix">Helical Ramp</option>
+                    </select>
+                  </label>
+                  <label>
+                    Program Points
+                    <input id="pathPoints" type="number" min="2" max="1000" step="1">
+                  </label>
+                  <label>
+                    Passes / Layers
+                    <input id="pathPasses" type="number" min="2" max="60" step="1">
+                  </label>
+                  <label class="span-2">
+                    Path / Seam Width
+                    <span class="input-with-unit">
+                      <input id="pathWidth" type="number" min="0" step="1">
+                      <span class="unit-label" data-unit-for="length">mm</span>
+                    </span>
+                  </label>
+                </div>
+                <p class="panel-head-note" id="pathSummary">--</p>
+                <p class="asset-status" id="strategyStatus">Parametric workcell path</p>
+              </div>
+            </details>
+
+            <details class="editor-section" open>
+              <summary>Program Poses</summary>
+              <div class="editor-body">
+                <p class="subhead">Start XYZABC</p>
+                <div class="pose-grid">
+                  <label>X<input id="startX" type="number" step="1"></label>
+                  <label>Y<input id="startY" type="number" step="1"></label>
+                  <label>Z<input id="startZ" type="number" step="1"></label>
+                  <label>A<input id="startA" type="number" step="1"></label>
+                  <label>B<input id="startB" type="number" step="1"></label>
+                  <label>C<input id="startC" type="number" step="1"></label>
+                </div>
+
+                <p class="subhead">End XYZABC</p>
+                <div class="pose-grid">
+                  <label>X<input id="endX" type="number" step="1"></label>
+                  <label>Y<input id="endY" type="number" step="1"></label>
+                  <label>Z<input id="endZ" type="number" step="1"></label>
+                  <label>A<input id="endA" type="number" step="1"></label>
+                  <label>B<input id="endB" type="number" step="1"></label>
+                  <label>C<input id="endC" type="number" step="1"></label>
+                </div>
+              </div>
+            </details>
+
+            <details class="editor-section" open>
+              <summary>Workpiece Setup</summary>
+              <div class="editor-body">
+                <label class="file-field">
+                  STEP / STP / STL
+                  <input id="workpieceFile" type="file" accept=".step,.stp,.stl">
+                </label>
+                <div class="upload-row">
+                  <button type="button" class="button compact" id="uploadWorkpiece">Import Workpiece</button>
+                  <span class="asset-status" id="workpieceStatus">Using stock box</span>
+                </div>
+                <p class="subhead">Workpiece XYZABC in WCS</p>
+                <div class="pose-grid">
+                  <label>X<input id="workpieceX" type="number" step="1"></label>
+                  <label>Y<input id="workpieceY" type="number" step="1"></label>
+                  <label>Z<input id="workpieceZ" type="number" step="1"></label>
+                  <label>A<input id="workpieceA" type="number" step="1"></label>
+                  <label>B<input id="workpieceB" type="number" step="1"></label>
+                  <label>C<input id="workpieceC" type="number" step="1"></label>
+                </div>
+              </div>
+            </details>
+
+            <details class="editor-section" open>
+              <summary>Tool And TCP</summary>
+              <div class="editor-body">
+                <p class="subhead">TCP XYZABC relative to robot flange</p>
+                <div class="pose-grid">
+                  <label>X<input id="tcpX" type="number" step="1"></label>
+                  <label>Y<input id="tcpY" type="number" step="1"></label>
+                  <label>Z<input id="tcpZ" type="number" step="1"></label>
+                  <label>A<input id="tcpA" type="number" step="1"></label>
+                  <label>B<input id="tcpB" type="number" step="1"></label>
+                  <label>C<input id="tcpC" type="number" step="1"></label>
+                </div>
+                <p class="asset-status" id="tcpToolStatus">Machining cutter TCP</p>
+                <label class="check-row" data-machining-only>
+                  <input id="autoToolSelection" type="checkbox" checked>
+                  Select machining tool automatically
+                </label>
+                <p class="asset-status" id="toolRecommendation" data-machining-only>Tool recommendation pending</p>
+              </div>
+            </details>
+
+            <details class="editor-section">
+              <summary>Fallback Stock</summary>
+              <div class="editor-body">
+                <label class="check-row">
+                  <input id="autoStockSize" type="checkbox" checked>
+                  Calculate stock from imported model
+                </label>
+                <p class="subhead">Size XYZ</p>
+                <div class="pose-grid">
+                  <label>X<input id="stockSizeX" type="number" min="0" step="1"></label>
+                  <label>Y<input id="stockSizeY" type="number" min="0" step="1"></label>
+                  <label>Z<input id="stockSizeZ" type="number" min="0" step="1"></label>
+                </div>
+              </div>
+            </details>
+
+            <details class="editor-section" open>
+              <summary>Scene Display</summary>
+              <div class="editor-body">
+                <div class="check-list">
+                  <label class="check-row"><input id="showFrames" type="checkbox" checked> Show coordinate frames</label>
+                  <label class="check-row"><input id="showToolpath" type="checkbox" checked> Show toolpath</label>
+                  <label class="check-row"><input id="showStock" type="checkbox" checked> Show workpiece stock</label>
+                </div>
+              </div>
+            </details>
+
+            <div class="sidebar-actions">
+              <button type="button" class="button primary" id="computeRobot">
+                <span class="loading-indicator"></span>
+                <span id="computeText">Compute Robot Program</span>
+              </button>
+              <button type="button" class="button" id="resetSimulation">Reset</button>
+            </div>
+          </aside>
+
+          <div class="viewport-column">
+            <div class="viewport-toolbar">
+              <div class="toolbar">
+                <span class="toolbar-label">Camera</span>
+                <button type="button" class="button compact" data-camera="iso">ISO</button>
+                <button type="button" class="button compact" data-camera="front">Front</button>
+                <button type="button" class="button compact" data-camera="top">Top</button>
+                <button type="button" class="button compact" data-camera="fit">Fit</button>
+              </div>
+              <span class="panel-head-note">Mouse wheel: zoom | Drag: orbit | Right drag: pan</span>
+            </div>
+
+            <div class="robot-status" id="robotStatus">
+              <span class="status-dot warning" id="robotStatusDot"></span>
+              <span id="robotStatusText">Edit the path and press Compute Robot Program.</span>
+            </div>
+
+            <div id="realRobotViewer" class="robot-viewer">
+              <div class="viewer-placeholder">The real KUKA robot cell will appear here after IK is computed.</div>
+            </div>
+
+            <div class="playback-bar">
+              <div class="playback-buttons">
+                <button type="button" class="button square" id="firstFrame" title="First frame">|&lt;</button>
+                <button type="button" class="button square" id="previousFrame" title="Previous frame">&lt;</button>
+                <button type="button" class="button primary" id="playPath">Play</button>
+                <button type="button" class="button square" id="nextFrame" title="Next frame">&gt;</button>
+                <button type="button" class="button square" id="lastFrame" title="Last frame">&gt;|</button>
+                <button type="button" class="button" id="stopPath">Stop</button>
+              </div>
+
+              <div class="timeline-wrap">
+                <input class="timeline" id="timeline" type="range" min="0" max="0" value="0" disabled aria-label="Playback timeline">
+                <span class="frame-counter" id="frameCounter">0 / 0</span>
+              </div>
+
+              <label class="speed-control">
+                <span>Playback</span>
+                <select id="playbackSpeed">
+                  <option value="0.25">0.25x</option>
+                  <option value="0.5">0.5x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2.0x</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="diagnostics">
+          <div class="metric-strip">
+            <div class="metric">
+              <div class="metric-name">Program Poses</div>
+              <div class="metric-value" id="metricProgram">--</div>
+            </div>
+            <div class="metric">
+              <div class="metric-name">IK Targets</div>
+              <div class="metric-value" id="metricIk">--</div>
+            </div>
+            <div class="metric">
+              <div class="metric-name">TCP Travel</div>
+              <div class="metric-value" id="metricTravel">--</div>
+            </div>
+            <div class="metric">
+              <div class="metric-name" id="metricCycleLabel">Cut Cycle</div>
+              <div class="metric-value" id="metricCycle">--</div>
+            </div>
+            <div class="metric">
+              <div class="metric-name">Max Joint Step</div>
+              <div class="metric-value" id="metricJointStep">--</div>
+            </div>
+            <div class="metric">
+              <div class="metric-name">Max TCP Error</div>
+              <div class="metric-value" id="metricTcpError">--</div>
+            </div>
+          </div>
+
+          <div class="diagnostic-head">
+            <div class="tab-list" role="tablist">
+              <button type="button" class="tab-button active" data-tab="program">Robot Program</button>
+              <button type="button" class="tab-button" data-tab="joints">Current Joints</button>
+              <button type="button" class="tab-button" data-tab="frames">Frame Origins</button>
+              <button type="button" class="tab-button" data-tab="messages">Messages</button>
+            </div>
+            <div class="export-actions">
+              <button type="button" class="button compact" id="exportCsv">Export CSV</button>
+              <button type="button" class="button compact" id="exportJson">Export Project</button>
+            </div>
+          </div>
+
+          <div class="tab-panel active" id="programTab">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Point</th>
+                  <th>X</th>
+                  <th>Y</th>
+                  <th>Z</th>
+                  <th>A</th>
+                  <th>B</th>
+                  <th>C</th>
+                  <th>J1</th>
+                  <th>J2</th>
+                  <th>J3</th>
+                  <th>J4</th>
+                  <th>J5</th>
+                  <th>J6</th>
+                </tr>
+              </thead>
+              <tbody id="programBody"></tbody>
+            </table>
+          </div>
+
+          <div class="tab-panel" id="jointsTab">
+            <div class="joint-readout">
+              <div class="joint"><div class="joint-name">J1</div><div class="joint-value"><span id="joint1">--</span><span class="joint-unit">deg</span></div></div>
+              <div class="joint"><div class="joint-name">J2</div><div class="joint-value"><span id="joint2">--</span><span class="joint-unit">deg</span></div></div>
+              <div class="joint"><div class="joint-name">J3</div><div class="joint-value"><span id="joint3">--</span><span class="joint-unit">deg</span></div></div>
+              <div class="joint"><div class="joint-name">J4</div><div class="joint-value"><span id="joint4">--</span><span class="joint-unit">deg</span></div></div>
+              <div class="joint"><div class="joint-name">J5</div><div class="joint-value"><span id="joint5">--</span><span class="joint-unit">deg</span></div></div>
+              <div class="joint"><div class="joint-name">J6</div><div class="joint-value"><span id="joint6">--</span><span class="joint-unit">deg</span></div></div>
+            </div>
+          </div>
+
+          <div class="tab-panel" id="framesTab">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Frame in WCS</th>
+                  <th>X</th>
+                  <th>Y</th>
+                  <th>Z</th>
+                  <th>A</th>
+                  <th>B</th>
+                  <th>C</th>
+                </tr>
+              </thead>
+              <tbody id="frameOriginsBody"></tbody>
+            </table>
+          </div>
+
+          <div class="tab-panel" id="messagesTab">
+            <div class="button-row" style="padding-top:8px;">
+              <button type="button" class="button compact" id="clearMessages">Clear Messages</button>
+            </div>
+            <ul class="message-list" id="messageList"></ul>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

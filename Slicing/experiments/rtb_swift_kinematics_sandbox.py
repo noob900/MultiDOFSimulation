@@ -17,9 +17,10 @@ import swift.SwiftRoute as swift_route
 from spatialmath import SE3
 
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+EXPERIMENT_DIR = Path(__file__).resolve().parent
+SLICING_DIR = EXPERIMENT_DIR.parent
 KR10_URDF = (
-    SCRIPT_DIR
+    SLICING_DIR
     / "robot_models"
     / "kuka_experimental"
     / "kuka_kr10_support"

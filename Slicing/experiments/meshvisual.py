@@ -2584,8 +2584,9 @@ class MeshVisualizer:
         print("Interactive point picking enabled.")
 
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-KR10_R1100_URDF_PATH = SCRIPT_DIR / "robot_models" / "kuka_experimental" / "kuka_kr10_support" / "urdf" / "kr10r1100sixx_pybullet.urdf"
+EXPERIMENT_DIR = Path(__file__).resolve().parent
+SLICING_DIR = EXPERIMENT_DIR.parent
+KR10_R1100_URDF_PATH = SLICING_DIR / "robot_models" / "kuka_experimental" / "kuka_kr10_support" / "urdf" / "kr10r1100sixx_pybullet.urdf"
 
 # Edit these six values to define the KUKA KR10 R1100 sixx arm home. The 7th axis is the rotary table below.
 KR10_R1100_HOME_JOINT_ANGLES_DEG = np.array([0.0, -90.0, 90.0, 0.0, 0.0, 0.0], dtype=float)
@@ -2618,7 +2619,7 @@ FAST_PLAYBACK = True
 
 def main() -> None:
     visualizer = MeshVisualizer(
-        mesh_path=r"C:\Users\shish\C-\Slicing\Ramp.stl",
+        mesh_path=str(SLICING_DIR / "assets" / "workpieces" / "Ramp.stl"),
         wcs_origin=np.array([0, 0, 0]),
         stl_target_position=np.array([300, 200, 200]),
         stl_target_abc=np.array([0.0, 0.0, 0]),

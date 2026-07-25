@@ -1,0 +1,1070 @@
+  from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import secrets
+import sys
+import tempfile
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+import numpy as np
+import plotly.io as pio
+import pyvista as pv
+
+APP_DIR = Path(__file__).resolve().parent
+SLICING_DIR = APP_DIR.parent
+WEB_DIR = APP_DIR / "web"
+sys.path.insert(0, str(SLICING_DIR))
+
+from robot_path_planner import Robot6DOFPathplanning as robot_sim
+
+HTML_PATH = WEB_DIR / "index.html"
+HOST = "127.0.0.1"
+PORT = 8770
+MM_PER_INCH = 25.4
+ROBOT_LINKS = (
+    "base_link",
+    "link_1",
+    "link_2",
+    "link_3",
+    "link_4",
+    "link_5",
+    "link_6",
+    "flange",
+    "tool0",
+    "fronius_mtb500i",
+    "welding_tcp",
+)
+DEFAULT_FEED_MM_MIN = 1000.0
+AUTO_OPEN_BROWSER = os.environ.get("CNC_AUTO_OPEN_BROWSER", "1") not in {"0", "false", "False"}
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+SUPPORTED_WORKPIECE_EXTENSIONS = {".step", ".stp", ".stl"}
+
+
+def pose_to_frame_mm(
+    pose: np.ndarray,
+    unit_mode: str,
+    use_program_orientation: bool = False,
+) -> np.ndarray:
+    pose_mm = np.asarray(pose, dtype=float).copy()
+    if unit_mode == "imperial":
+        pose_mm[:3] *= MM_PER_INCH
+    if use_program_orientation:
+        return robot_sim.xyzabc_frame_mm(pose_mm)
+    return robot_sim.outward_tcp_frame_mm(pose_mm[:3])
+
+
+def convert_point_from_mm(point: np.ndarray, unit_mode: str) -> list[float]:
+    values = np.asarray(point, dtype=float).copy()
+    if unit_mode == "imperial":
+        values /= MM_PER_INCH
+    return [float(value) for value in values]
+
+
+def frame_xyzabc(frame: np.ndarray, unit_mode: str = "metric") -> list[float]:
+    rotation = np.asarray(frame, dtype=float)[:3, :3]
+    b = np.arcsin(np.clip(-rotation[2, 0], -1.0, 1.0))
+    if abs(float(np.cos(b))) > 1e-9:
+        a = np.arctan2(rotation[1, 0], rotation[0, 0])
+        c = np.arctan2(rotation[2, 1], rotation[2, 2])
+    else:
+        a = np.arctan2(-rotation[0, 1], rotation[1, 1])
+        c = 0.0
+    xyz = convert_point_from_mm(np.asarray(frame, dtype=float)[:3, 3], unit_mode)
+    return xyz + [float(value) for value in np.degrees([a, b, c])]
+
+
+@dataclass(frozen=True)
+class WorkpieceMesh:
+    asset_id: str
+    filename: str
+    vertices_mm: np.ndarray
+    faces: np.ndarray
+    size_mm: np.ndarray
+
+
+class WorkpieceStore:
+    def __init__(self) -> None:
+        self.assets: dict[str, WorkpieceMesh] = {}
+        self.lock = threading.Lock()
+
+    def import_file(self, filename: str, data: bytes) -> WorkpieceMesh:
+        safe_name = Path(filename).name
+        extension = Path(safe_name).suffix.lower()
+        if extension not in SUPPORTED_WORKPIECE_EXTENSIONS:
+            raise ValueError("Workpiece must be a STEP, STP, or STL file.")
+        if not data:
+            raise ValueError("The uploaded workpiece file is empty.")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ValueError("Workpiece files are limited to 64 MB.")
+
+        with tempfile.NamedTemporaryFile(suffix=extension, delete=False) as temporary_file:
+            temporary_file.write(data)
+            temporary_path = Path(temporary_file.name)
+        try:
+            vertices, faces = self.tessellate(temporary_path, extension)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+        minimum = vertices.min(axis=0)
+        maximum = vertices.max(axis=0)
+        vertices = vertices - (minimum + maximum) * 0.5
+        asset = WorkpieceMesh(
+            asset_id=secrets.token_urlsafe(12),
+            filename=safe_name,
+            vertices_mm=vertices,
+            faces=faces,
+            size_mm=maximum - minimum,
+        )
+        with self.lock:
+            self.assets[asset.asset_id] = asset
+            while len(self.assets) > 8:
+                self.assets.pop(next(iter(self.assets)))
+        return asset
+
+    def tessellate(self, path: Path, extension: str) -> tuple[np.ndarray, np.ndarray]:
+        if extension == ".stl":
+            import trimesh
+
+            mesh = trimesh.load(path, force="mesh")
+            vertices = np.asarray(mesh.vertices, dtype=float)
+            faces = np.asarray(mesh.faces, dtype=int)
+        else:
+            import cadquery as cq
+
+            shape = cq.importers.importStep(str(path)).val()
+            vectors, triangles = shape.tessellate(0.35)
+            vertices = np.asarray([vector.toTuple() for vector in vectors], dtype=float)
+            faces = np.asarray(triangles, dtype=int)
+        if vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices):
+            raise ValueError("The workpiece contains no tessellated vertices.")
+        if faces.ndim != 2 or faces.shape[1] != 3 or not len(faces):
+            raise ValueError("The workpiece contains no triangular faces.")
+        if len(faces) > 120_000:
+            raise ValueError("The workpiece is too detailed; upload a model below 120,000 triangles.")
+        return vertices, faces
+
+    def get(self, asset_id: str | None) -> WorkpieceMesh | None:
+        if not asset_id:
+            return None
+        with self.lock:
+            return self.assets.get(asset_id)
+
+
+def automatic_stock_size_mm(asset: WorkpieceMesh) -> np.ndarray:
+    allowance = max(5.0, min(20.0, float(np.max(asset.size_mm)) * 0.06))
+    return asset.size_mm + allowance * 2.0
+
+
+def recommend_machining_tool(asset: WorkpieceMesh, operation: str) -> dict:
+    positive_extents = asset.size_mm[asset.size_mm > 1e-6]
+    feature_scale = float(np.min(positive_extents)) if len(positive_extents) else 10.0
+    if operation == "drilling":
+        tool_type = "twist_drill"
+        diameter = np.clip(feature_scale * 0.12, 3.0, 12.0)
+        flutes = 2
+    elif operation == "carving_3d":
+        tool_type = "ball_nose"
+        diameter = np.clip(feature_scale * 0.08, 2.0, 10.0)
+        flutes = 2
+    elif operation == "clearing":
+        tool_type = "flat_end_mill"
+        diameter = np.clip(feature_scale * 0.18, 6.0, 20.0)
+        flutes = 3
+    elif operation == "contour":
+        tool_type = "flat_end_mill"
+        diameter = np.clip(feature_scale * 0.12, 4.0, 16.0)
+        flutes = 3
+    else:
+        tool_type = "ball_nose" if asset.size_mm[2] > feature_scale * 1.5 else "flat_end_mill"
+        diameter = np.clip(feature_scale * 0.1, 3.0, 12.0)
+        flutes = 2 if tool_type == "ball_nose" else 3
+    return {
+        "type": tool_type,
+        "diameterMm": float(round(float(diameter), 2)),
+        "flutes": flutes,
+        "label": {
+            "twist_drill": "Twist drill",
+            "ball_nose": "Ball-nose end mill",
+            "flat_end_mill": "Flat end mill",
+        }[tool_type],
+    }
+
+
+class CadToolpathPlanner:
+    def __init__(self, asset: WorkpieceMesh):
+        import trimesh
+
+        self.asset = asset
+        self.mesh = trimesh.Trimesh(
+            vertices=asset.vertices_mm.copy(),
+            faces=asset.faces.copy(),
+            process=False,
+        )
+        self.minimum = self.mesh.bounds[0]
+        self.maximum = self.mesh.bounds[1]
+        self.extents = self.maximum - self.minimum
+
+    def generate(
+        self,
+        mode: str,
+        operation: str,
+        point_count: int,
+        passes: int,
+        tool_diameter_mm: float,
+    ) -> tuple[list[list[float]], list[str]]:
+        point_count = int(np.clip(point_count, 8, 1000))
+        passes = int(np.clip(passes, 1, 30))
+        warnings: list[str] = []
+        if mode == "welding":
+            if operation == "seam_curve":
+                samples = self.curved_seam(point_count)
+            elif operation == "seam_contour":
+                samples = self.section_samples(point_count, 0.5)
+            else:
+                samples = self.linear_seam(point_count)
+        elif operation == "drilling":
+            samples = self.drilling_cycle(passes, max(2.0, tool_diameter_mm))
+        elif operation == "contour":
+            samples = self.section_samples(point_count, 0.12)
+        elif operation == "clearing":
+            samples = self.clearing_path(point_count, passes, tool_diameter_mm)
+            warnings.append("Clearing is a geometric roughing preview; verify collisions before robot execution.")
+        else:
+            samples = self.surface_raster(point_count, passes)
+            if operation == "carving_3d":
+                samples = [
+                    (point + normal * max(0.2, tool_diameter_mm * 0.04), normal)
+                    for point, normal in samples
+                ]
+                warnings.append(
+                    "3D carving uses a top-projected height map; undercuts require an additional indexed setup."
+                )
+        poses = [self.pose_from_surface(point, normal) for point, normal in samples]
+        if len(poses) < 2:
+            raise ValueError("The selected strategy could not generate a path on this workpiece.")
+        return poses, warnings
+
+    def linear_seam(self, count: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        margin = self.extents[:2] * 0.08
+        x = np.linspace(self.minimum[0] + margin[0], self.maximum[0] - margin[0], count)
+        y = np.full(count, (self.minimum[1] + self.maximum[1]) * 0.5)
+        return self.project_top(np.column_stack((x, y)))
+
+    def curved_seam(self, count: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        margin = self.extents[:2] * 0.08
+        progress = np.linspace(0.0, 1.0, count)
+        x = self.minimum[0] + margin[0] + progress * max(1e-6, self.extents[0] - margin[0] * 2.0)
+        center_y = (self.minimum[1] + self.maximum[1]) * 0.5
+        y = center_y + np.sin(progress * np.pi * 2.0) * self.extents[1] * 0.22
+        return self.project_top(np.column_stack((x, y)))
+
+    def surface_raster(self, count: int, passes: int) -> list[tuple[np.ndarray, np.ndarray]]:
+        passes = max(2, min(passes, count // 2))
+        per_pass = max(2, int(np.ceil(count / passes)))
+        y_values = np.linspace(self.minimum[1], self.maximum[1], passes)
+        xy = []
+        for row, y_value in enumerate(y_values):
+            x_values = np.linspace(self.minimum[0], self.maximum[0], per_pass)
+            if row % 2:
+                x_values = x_values[::-1]
+            xy.extend((x_value, y_value) for x_value in x_values)
+        return self.project_top(np.asarray(xy[:count], dtype=float))
+
+    def drilling_cycle(self, grid_size: int, diameter: float) -> list[tuple[np.ndarray, np.ndarray]]:
+        grid_size = int(np.clip(grid_size, 2, 6))
+        x_values = np.linspace(self.minimum[0] + self.extents[0] * 0.2, self.maximum[0] - self.extents[0] * 0.2, grid_size)
+        y_values = np.linspace(self.minimum[1] + self.extents[1] * 0.2, self.maximum[1] - self.extents[1] * 0.2, grid_size)
+        projected = self.project_top(np.asarray([(x, y) for y in y_values for x in x_values], dtype=float))
+        cycle = []
+        depth = max(diameter * 1.5, min(15.0, self.extents[2] * 0.12))
+        for point, normal in projected:
+            cycle.extend(
+                [
+                    (point + normal * 18.0, normal),
+                    (point + normal * 2.0, normal),
+                    (point - normal * depth, normal),
+                    (point + normal * 18.0, normal),
+                ]
+            )
+        return cycle
+
+    def clearing_path(
+        self,
+        count: int,
+        layers: int,
+        tool_diameter: float,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        base_samples = self.surface_raster(max(count, layers * 8), max(2, min(layers, 12)))
+        if not base_samples:
+            return []
+        stock_top = self.maximum[2] + max(5.0, tool_diameter)
+        layer_values = np.linspace(stock_top, self.minimum[2] + self.extents[2] * 0.12, max(2, min(layers, 8)))
+        samples = []
+        for layer_index, layer in enumerate(layer_values):
+            row = base_samples if layer_index % 2 == 0 else list(reversed(base_samples))
+            for surface_point, _normal in row:
+                if surface_point[2] < layer - max(0.5, tool_diameter * 0.1):
+                    samples.append((np.array([surface_point[0], surface_point[1], layer]), np.array([0.0, 0.0, 1.0])))
+                if len(samples) >= count:
+                    return samples
+        return samples
+
+    def section_samples(self, count: int, height_fraction: float) -> list[tuple[np.ndarray, np.ndarray]]:
+        z_value = float(self.minimum[2] + self.extents[2] * height_fraction)
+        import trimesh
+
+        segments = trimesh.intersections.mesh_plane(
+            self.mesh,
+            plane_normal=np.array([0.0, 0.0, 1.0]),
+            plane_origin=np.array([0.0, 0.0, z_value]),
+        )
+        if segments is None or not len(segments):
+            return self.surface_raster(count, max(2, int(np.sqrt(count))))
+        curve = self.order_segments(np.asarray(segments, dtype=float))
+        points = self.resample_polyline(curve, count)
+        return self.closest_surface(points)
+
+    def order_segments(self, segments: np.ndarray) -> np.ndarray:
+        remaining = [segment.copy() for segment in segments]
+        first = remaining.pop(0)
+        ordered = [first[0], first[1]]
+        tolerance = max(1e-5, float(np.max(self.extents)) * 1e-6)
+        while remaining:
+            current = ordered[-1]
+            distances = [
+                min(
+                    float(np.linalg.norm(segment[0] - current)),
+                    float(np.linalg.norm(segment[1] - current)),
+                )
+                for segment in remaining
+            ]
+            nearest_index = int(np.argmin(distances))
+            if distances[nearest_index] > tolerance * 20.0 and len(ordered) >= 3:
+                break
+            segment = remaining.pop(nearest_index)
+            if float(np.linalg.norm(segment[1] - current)) < float(np.linalg.norm(segment[0] - current)):
+                segment = segment[::-1]
+            ordered.append(segment[1])
+        return np.asarray(ordered, dtype=float)
+
+    def project_top(self, xy_points: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+        if not len(xy_points):
+            return []
+        ray_height = self.maximum[2] + max(10.0, self.extents[2] * 0.2)
+        origins = np.column_stack((xy_points, np.full(len(xy_points), ray_height)))
+        directions = np.tile([0.0, 0.0, -1.0], (len(origins), 1))
+        locations, ray_indices, triangle_indices = self.mesh.ray.intersects_location(
+            origins,
+            directions,
+            multiple_hits=False,
+        )
+        hits = {}
+        for location, ray_index, triangle_index in zip(locations, ray_indices, triangle_indices):
+            normal = np.asarray(self.mesh.face_normals[int(triangle_index)], dtype=float)
+            if normal[2] < 0.0:
+                normal = -normal
+            hits[int(ray_index)] = (np.asarray(location, dtype=float), self.normalize(normal))
+        return [hits[index] for index in range(len(xy_points)) if index in hits]
+
+    def closest_surface(self, points: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+        import trimesh
+
+        closest, _distance, triangle_ids = trimesh.proximity.closest_point(self.mesh, points)
+        samples = []
+        for point, triangle_id in zip(closest, triangle_ids):
+            normal = np.asarray(self.mesh.face_normals[int(triangle_id)], dtype=float)
+            radial = np.asarray(point, dtype=float)
+            if float(np.dot(normal, radial)) < 0.0:
+                normal = -normal
+            samples.append((np.asarray(point, dtype=float), self.normalize(normal)))
+        return samples
+
+    def pose_from_surface(self, point: np.ndarray, normal: np.ndarray) -> list[float]:
+        z_axis = self.normalize(normal)
+        reference = np.array([1.0, 0.0, 0.0], dtype=float)
+        x_axis = reference - z_axis * float(np.dot(reference, z_axis))
+        if float(np.linalg.norm(x_axis)) < 1e-9:
+            reference = np.array([0.0, 1.0, 0.0], dtype=float)
+            x_axis = reference - z_axis * float(np.dot(reference, z_axis))
+        x_axis = self.normalize(x_axis)
+        y_axis = self.normalize(np.cross(z_axis, x_axis))
+        x_axis = self.normalize(np.cross(y_axis, z_axis))
+        frame = np.eye(4)
+        frame[:3, 0] = x_axis
+        frame[:3, 1] = y_axis
+        frame[:3, 2] = z_axis
+        frame[:3, 3] = point
+        return frame_xyzabc(frame)
+
+    def resample_polyline(self, points: np.ndarray, count: int) -> np.ndarray:
+        if len(points) < 2:
+            return points
+        lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        cumulative = np.concatenate(([0.0], np.cumsum(lengths)))
+        if cumulative[-1] < 1e-9:
+            return points[:1]
+        samples = np.linspace(0.0, cumulative[-1], count)
+        return np.column_stack(
+            [np.interp(samples, cumulative, points[:, axis]) for axis in range(3)]
+        )
+
+    def polyline_length(self, points: np.ndarray) -> float:
+        return float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
+
+    def normalize(self, vector: np.ndarray) -> np.ndarray:
+        length = float(np.linalg.norm(vector))
+        if length < 1e-12:
+            return np.array([0.0, 0.0, 1.0], dtype=float)
+        return np.asarray(vector, dtype=float) / length
+
+
+class WorkcellRobotModel(robot_sim.RobotModel):
+    def __init__(self, urdf_path: Path, home_q_deg, target_q_deg):
+        super().__init__(urdf_path, home_q_deg, target_q_deg)
+        tool_frame = super().fk_mm(self.home_q, robot_sim.TOOL_LINK)
+        tcp_frame = super().tcp_frame_mm(self.home_q)
+        self.tool_to_wire_tip_mm = np.linalg.inv(tool_frame) @ tcp_frame
+        self.operation_mode = "welding"
+        self.tcp_from_flange_mm = self.tcp_from_ik_end_mm.copy()
+
+    def configure_tool(self, mode: str, tcp_xyzabc_from_flange: np.ndarray) -> None:
+        if mode not in {"machining", "welding"}:
+            raise ValueError("mode must be machining or welding.")
+        pose = np.asarray(tcp_xyzabc_from_flange, dtype=float)
+        if pose.shape != (6,) or not np.all(np.isfinite(pose)):
+            raise ValueError("Flange-to-TCP pose must contain six finite XYZABC values.")
+        self.operation_mode = mode
+        self.tcp_from_flange_mm = robot_sim.xyzabc_frame_mm(pose)
+        self.tcp_from_ik_end_mm = self.tcp_from_flange_mm.copy()
+
+    def flange_frame_mm(self, q: np.ndarray) -> np.ndarray:
+        return super().fk_mm(q, robot_sim.FLANGE_LINK)
+
+    def tcp_frame_mm(self, q: np.ndarray) -> np.ndarray:
+        if not hasattr(self, "tcp_from_flange_mm"):
+            return super().tcp_frame_mm(q)
+        return self.flange_frame_mm(q) @ self.tcp_from_flange_mm
+
+    def display_frame_mm(self, q: np.ndarray, link_name: str) -> np.ndarray:
+        if link_name == robot_sim.FLANGE_LINK:
+            return super().fk_mm(q, robot_sim.TOOL_MOUNT_LINK)
+        if link_name == robot_sim.END_EFFECTOR_LINK:
+            return self.tcp_frame_mm(q)
+        return super().display_frame_mm(q, link_name)
+
+    def visual_frame_mm(self, q: np.ndarray, link_name: str) -> np.ndarray:
+        if link_name == robot_sim.TOOL_LINK:
+            return self.tcp_frame_mm(q) @ np.linalg.inv(self.tool_to_wire_tip_mm)
+        if link_name == "machining_tool":
+            return self.tcp_frame_mm(q)
+        return super().fk_mm(q, link_name)
+
+    def visual_links(self):
+        for link_name, mesh_path, color in super().visual_links():
+            if link_name == robot_sim.TOOL_LINK and self.operation_mode != "welding":
+                continue
+            yield link_name, mesh_path, color
+
+    def generated_visual_meshes(self):
+        if self.operation_mode != "machining":
+            return []
+        cutter = pv.Cylinder(
+            center=(0.0, 0.0, 45.0),
+            direction=(0.0, 0.0, 1.0),
+            radius=8.0,
+            height=90.0,
+            resolution=32,
+        ).triangulate()
+        holder = pv.Cylinder(
+            center=(0.0, 0.0, 135.0),
+            direction=(0.0, 0.0, 1.0),
+            radius=24.0,
+            height=90.0,
+            resolution=32,
+        ).triangulate()
+        return [("machining_tool", cutter.merge(holder), [0.24, 0.27, 0.29, 1.0])]
+
+
+@dataclass
+class CncToolPath:
+    frames: list[np.ndarray]
+
+    @property
+    def points(self) -> np.ndarray:
+        return np.asarray([frame[:3, 3] for frame in self.frames], dtype=float)
+
+    def target_frames(self, max_count: int = robot_sim.MAX_IK_FRAMES, standoff: float = 0.0) -> list[np.ndarray]:
+        return [self.frames[index] for index in self.sample_indices(max_count)]
+
+    def sample_indices(self, max_count: int = robot_sim.MAX_IK_FRAMES) -> list[int]:
+        if len(self.frames) <= max_count:
+            return list(range(len(self.frames)))
+        return [int(index) for index in np.linspace(0, len(self.frames) - 1, max_count)]
+
+
+class CncRobotSimulation:
+    def __init__(self, workpieces: WorkpieceStore) -> None:
+        self.workpieces = workpieces
+        self.robot_model = WorkcellRobotModel(
+            robot_sim.ROBOT_URDF,
+            robot_sim.ROBOT_HOME_Q_DEG,
+            robot_sim.ROBOT_TARGET_Q_DEG,
+        )
+        self.solve_lock = threading.Lock()
+
+    def solve(
+        self,
+        poses: list[list[float]],
+        unit_mode: str,
+        feed_rate: float = DEFAULT_FEED_MM_MIN,
+        stock: dict | None = None,
+        mode: str = "machining",
+        tcp_pose: list[float] | None = None,
+        use_program_orientation: bool = False,
+    ) -> dict:
+        if len(poses) < 2:
+            raise ValueError("Toolpath must contain at least two XYZABC poses.")
+        pose_values = np.asarray(poses, dtype=float)
+        if pose_values.ndim != 2 or pose_values.shape[1] != 6 or not np.all(np.isfinite(pose_values)):
+            raise ValueError("Every toolpath pose must contain six finite XYZABC values.")
+        if len(pose_values) > 2000:
+            raise ValueError("Toolpath is limited to 2000 programmed poses.")
+
+        tcp_values = np.asarray(tcp_pose, dtype=float)
+        if tcp_values.shape != (6,) or not np.all(np.isfinite(tcp_values)):
+            raise ValueError("tcpPose must contain six finite flange-relative XYZABC values.")
+        if unit_mode == "imperial":
+            tcp_values[:3] *= MM_PER_INCH
+
+        with self.solve_lock:
+            self.robot_model.configure_tool(mode, tcp_values)
+            return self.solve_configured(
+                pose_values,
+                unit_mode,
+                feed_rate,
+                stock,
+                mode,
+                use_program_orientation,
+            )
+
+    def solve_configured(
+        self,
+        pose_values: np.ndarray,
+        unit_mode: str,
+        feed_rate: float,
+        stock: dict | None,
+        mode: str,
+        use_program_orientation: bool,
+    ) -> dict:
+        target_frames = [
+            pose_to_frame_mm(pose, unit_mode, use_program_orientation)
+            for pose in pose_values
+        ]
+        path = CncToolPath(target_frames)
+        sampled_indices = path.sample_indices()
+        simulator, figure = self.robot_figure(path)
+        q_values = simulator.robot_motion_q
+        solved_targets = simulator.target_frames
+        frames = [
+            self.robot_frame(q, unit_mode, sampled_indices[index], pose_values[sampled_indices[index]])
+            for index, q in enumerate(q_values)
+        ]
+        metrics, warnings = self.simulation_metrics(
+            pose_values,
+            target_frames,
+            solved_targets,
+            q_values,
+            feed_rate,
+            unit_mode,
+        )
+        self.add_stock_to_figure(figure, stock, unit_mode, target_frames)
+        self.style_figure(figure)
+        workpiece_pose = self.workpiece_frame(stock, unit_mode)
+        return {
+            "ok": True,
+            "mode": mode,
+            "frames": frames,
+            "figure": figure,
+            "metrics": metrics,
+            "warnings": warnings,
+            "joint_names": [f"J{index + 1}" for index in range(self.robot_model.robot.n)],
+            "link_names": [name for name in ROBOT_LINKS if self.has_link(name)],
+            "unit_mode": unit_mode,
+            "workpiece_frame": frame_xyzabc(workpiece_pose, unit_mode),
+            "tcp_from_flange": frame_xyzabc(self.robot_model.tcp_from_flange_mm, unit_mode),
+        }
+
+    def robot_figure(self, path: CncToolPath) -> tuple[robot_sim.RobotHtmlSimulator, dict]:
+        simulator = robot_sim.RobotHtmlSimulator(
+            self.robot_model,
+            HTML_PATH,
+            workobject=None,
+            surface_path=path,
+            animation_frames=max(robot_sim.ANIMATION_FRAMES, len(path.frames)),
+        )
+        figure_json = json.loads(pio.to_json(simulator.figure(), validate=False))
+        return simulator, figure_json
+
+    def robot_frame(
+        self,
+        q: np.ndarray,
+        unit_mode: str,
+        program_index: int,
+        programmed_pose: np.ndarray,
+    ) -> dict:
+        joints = []
+        link_names = []
+        for link_name in ROBOT_LINKS:
+            if not self.has_link(link_name):
+                continue
+            frame = self.robot_model.display_frame_mm(q, link_name)
+            joints.append(convert_point_from_mm(frame[:3, 3], unit_mode))
+            link_names.append(link_name)
+        tcp_frame = self.robot_model.tcp_frame_mm(q)
+        flange_frame = self.robot_model.display_frame_mm(q, robot_sim.FLANGE_LINK)
+        return {
+            "program_index": int(program_index),
+            "pose": [float(value) for value in programmed_pose],
+            "joints": joints,
+            "tcp": convert_point_from_mm(tcp_frame[:3, 3], unit_mode),
+            "q_deg": [float(value) for value in np.degrees(q)],
+            "link_names": link_names,
+            "frame_origins": [
+                {"name": "WCS / Robot base", "xyzabc": [0.0] * 6},
+                {"name": "Robot flange", "xyzabc": frame_xyzabc(flange_frame, unit_mode)},
+                {"name": "TCP", "xyzabc": frame_xyzabc(tcp_frame, unit_mode)},
+            ],
+        }
+
+    def simulation_metrics(
+        self,
+        pose_values: np.ndarray,
+        target_frames: list[np.ndarray],
+        solved_targets: list[np.ndarray],
+        q_values: list[np.ndarray],
+        feed_rate: float,
+        unit_mode: str,
+    ) -> tuple[dict, list[str]]:
+        points_mm = np.asarray([frame[:3, 3] for frame in target_frames], dtype=float)
+        segment_lengths = np.linalg.norm(np.diff(points_mm, axis=0), axis=1)
+        travel_mm = float(np.sum(segment_lengths))
+        feed_mm_min = float(feed_rate) * (MM_PER_INCH if unit_mode == "imperial" else 1.0)
+        if not np.isfinite(feed_mm_min) or feed_mm_min <= 0.0:
+            feed_mm_min = DEFAULT_FEED_MM_MIN
+        cycle_time_s = travel_mm / feed_mm_min * 60.0
+
+        q_array = np.asarray(q_values, dtype=float)
+        if len(q_array) > 1:
+            joint_steps_deg = np.degrees(
+                np.abs(np.asarray([self.robot_model.wrapped_joints(delta) for delta in np.diff(q_array, axis=0)]))
+            )
+            max_joint_step_deg = float(np.max(joint_steps_deg))
+        else:
+            max_joint_step_deg = 0.0
+
+        errors_mm = []
+        for q, target in zip(q_values, solved_targets):
+            actual = self.robot_model.tcp_frame_mm(q)
+            errors_mm.append(float(np.linalg.norm(actual[:3, 3] - target[:3, 3])))
+        max_tcp_error_mm = max(errors_mm, default=0.0)
+
+        q_limits = np.asarray(self.robot_model.robot.qlim, dtype=float)
+        joint_margin_deg = None
+        if q_limits.shape == (2, self.robot_model.robot.n) and len(q_array):
+            lower_margin = q_array - q_limits[0]
+            upper_margin = q_limits[1] - q_array
+            joint_margin_deg = float(np.degrees(np.min(np.minimum(lower_margin, upper_margin))))
+
+        travel_display = travel_mm / MM_PER_INCH if unit_mode == "imperial" else travel_mm
+        warnings = []
+        if max_tcp_error_mm > 5.0:
+            warnings.append(f"Maximum TCP position error is {max_tcp_error_mm:.1f} mm.")
+        if max_joint_step_deg > 45.0:
+            warnings.append(f"Joint discontinuity detected: {max_joint_step_deg:.1f} deg maximum step.")
+        if joint_margin_deg is not None and joint_margin_deg < 2.0:
+            warnings.append(f"A robot joint approaches its limit within {joint_margin_deg:.1f} deg.")
+
+        metrics = {
+            "program_poses": int(len(pose_values)),
+            "ik_poses": int(len(q_values)),
+            "animation_frames": int(max(robot_sim.ANIMATION_FRAMES, len(target_frames))),
+            "travel": travel_display,
+            "travel_unit": "in" if unit_mode == "imperial" else "mm",
+            "cycle_time_s": cycle_time_s,
+            "max_joint_step_deg": max_joint_step_deg,
+            "max_tcp_error_mm": max_tcp_error_mm,
+            "joint_limit_margin_deg": joint_margin_deg,
+            "status": "warning" if warnings else "ready",
+        }
+        return metrics, warnings
+
+    def add_stock_to_figure(
+        self,
+        figure: dict,
+        stock: dict | None,
+        unit_mode: str,
+        target_frames: list[np.ndarray],
+    ) -> None:
+        if isinstance(stock, dict) and stock.get("visible") is False:
+            return
+        points = np.asarray([frame[:3, 3] for frame in target_frames], dtype=float)
+        path_min = np.min(points, axis=0)
+        path_max = np.max(points, axis=0)
+        default_size = np.maximum(path_max - path_min + np.array([120.0, 120.0, 40.0]), [200.0, 160.0, 40.0])
+        default_center = np.array(
+            [(path_min[0] + path_max[0]) * 0.5, (path_min[1] + path_max[1]) * 0.5, path_min[2] - default_size[2] * 0.5],
+            dtype=float,
+        )
+
+        workpiece_frame = self.workpiece_frame(stock, unit_mode, fallback_center=default_center)
+        size = np.asarray((stock or {}).get("size", default_size), dtype=float)
+        if size.shape != (3,) or not np.all(np.isfinite(size)):
+            raise ValueError("Stock size must contain three finite values.")
+        if unit_mode == "imperial" and stock:
+            size *= MM_PER_INCH
+        if np.any(size <= 0.0):
+            raise ValueError("Stock dimensions must be greater than zero.")
+
+        asset = self.workpieces.get((stock or {}).get("assetId"))
+        if asset is not None:
+            vertices = self.transform_points(asset.vertices_mm, workpiece_frame)
+            faces = asset.faces
+            figure.setdefault("data", []).append(
+                {
+                    "type": "mesh3d",
+                    "x": vertices[:, 0].tolist(),
+                    "y": vertices[:, 1].tolist(),
+                    "z": vertices[:, 2].tolist(),
+                    "i": faces[:, 0].tolist(),
+                    "j": faces[:, 1].tolist(),
+                    "k": faces[:, 2].tolist(),
+                    "color": "#8b949e",
+                    "opacity": 0.58,
+                    "flatshading": False,
+                    "name": f"Workpiece: {asset.filename}",
+                    "hovertemplate": f"{asset.filename}<extra></extra>",
+                    "showlegend": False,
+                }
+            )
+            self.add_workpiece_origin(figure, workpiece_frame, unit_mode)
+            return
+
+        half = size * 0.5
+        local_vertices = np.asarray(
+            [
+                [-half[0], -half[1], -half[2]],
+                [half[0], -half[1], -half[2]],
+                [half[0], half[1], -half[2]],
+                [-half[0], half[1], -half[2]],
+                [-half[0], -half[1], half[2]],
+                [half[0], -half[1], half[2]],
+                [half[0], half[1], half[2]],
+                [-half[0], half[1], half[2]],
+            ],
+            dtype=float,
+        )
+        vertices = self.transform_points(local_vertices, workpiece_frame)
+        figure.setdefault("data", []).append(
+            {
+                "type": "mesh3d",
+                "x": vertices[:, 0].tolist(),
+                "y": vertices[:, 1].tolist(),
+                "z": vertices[:, 2].tolist(),
+                "i": [0, 0, 4, 4, 0, 1, 2, 3, 0, 0, 1, 1],
+                "j": [1, 2, 5, 6, 4, 5, 6, 7, 3, 7, 2, 6],
+                "k": [2, 3, 6, 7, 5, 6, 7, 4, 7, 4, 6, 5],
+                "color": "#8b949e",
+                "opacity": 0.34,
+                "flatshading": True,
+                "name": "Stock",
+                "hovertemplate": "Workpiece stock<extra></extra>",
+                "showlegend": False,
+            }
+        )
+        edge_indices = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+        edge_x, edge_y, edge_z = [], [], []
+        for start, end in edge_indices:
+            edge_x.extend([vertices[start, 0], vertices[end, 0], None])
+            edge_y.extend([vertices[start, 1], vertices[end, 1], None])
+            edge_z.extend([vertices[start, 2], vertices[end, 2], None])
+        figure["data"].append(
+            {
+                "type": "scatter3d",
+                "mode": "lines",
+                "x": edge_x,
+                "y": edge_y,
+                "z": edge_z,
+                "line": {"color": "#56616a", "width": 2},
+                "name": "Stock edges",
+                "hoverinfo": "skip",
+                "showlegend": False,
+            }
+        )
+        self.add_workpiece_origin(figure, workpiece_frame, unit_mode)
+
+    def add_workpiece_origin(self, figure: dict, frame: np.ndarray, unit_mode: str) -> None:
+        xyzabc = frame_xyzabc(frame, unit_mode)
+        origin = frame[:3, 3]
+        figure.setdefault("data", []).append(
+            {
+                "type": "scatter3d",
+                "mode": "markers",
+                "x": [float(origin[0])],
+                "y": [float(origin[1])],
+                "z": [float(origin[2])],
+                "marker": {"size": 5, "color": "#111827", "symbol": "diamond"},
+                "name": "Workpiece origin",
+                "customdata": [[*xyzabc]],
+                "hovertemplate": (
+                    "Workpiece origin in WCS"
+                    "<br>X %{customdata[0]:.3f}  Y %{customdata[1]:.3f}  Z %{customdata[2]:.3f}"
+                    "<br>A %{customdata[3]:.3f}  B %{customdata[4]:.3f}  C %{customdata[5]:.3f}"
+                    "<extra></extra>"
+                ),
+                "showlegend": False,
+            }
+        )
+
+    def workpiece_frame(
+        self,
+        stock: dict | None,
+        unit_mode: str,
+        fallback_center: np.ndarray | None = None,
+    ) -> np.ndarray:
+        fallback = np.zeros(3, dtype=float) if fallback_center is None else np.asarray(fallback_center, dtype=float)
+        pose = np.asarray((stock or {}).get("pose", [*fallback, 0.0, 0.0, 0.0]), dtype=float)
+        if pose.shape != (6,) or not np.all(np.isfinite(pose)):
+            raise ValueError("Workpiece pose must contain six finite XYZABC values.")
+        if unit_mode == "imperial" and stock:
+            pose[:3] *= MM_PER_INCH
+        return robot_sim.xyzabc_frame_mm(pose)
+
+    def transform_points(self, points: np.ndarray, frame: np.ndarray) -> np.ndarray:
+        values = np.asarray(points, dtype=float)
+        return values @ frame[:3, :3].T + frame[:3, 3]
+
+    def style_figure(self, figure: dict) -> None:
+        layout = figure.setdefault("layout", {})
+        layout.update(
+            {
+                "title": None,
+                "paper_bgcolor": "#f7f9fa",
+                "plot_bgcolor": "#f7f9fa",
+                "font": {"family": "Arial, sans-serif", "color": "#263238", "size": 11},
+                "margin": {"l": 0, "r": 0, "t": 0, "b": 0},
+                "showlegend": False,
+                "updatemenus": [],
+                "sliders": [],
+                "uirevision": "cnc-workcell",
+            }
+        )
+        scene = layout.setdefault("scene", {})
+        scene.update(
+            {
+                "aspectmode": "data",
+                "dragmode": "orbit",
+                "bgcolor": "#f7f9fa",
+                "camera": {"eye": {"x": 1.65, "y": -1.55, "z": 1.05}, "up": {"x": 0, "y": 0, "z": 1}},
+            }
+        )
+        for axis_name in ("xaxis", "yaxis", "zaxis"):
+            axis = scene.setdefault(axis_name, {})
+            axis.update(
+                {
+                    "showbackground": True,
+                    "backgroundcolor": "#f1f4f5",
+                    "gridcolor": "#d8e0e3",
+                    "zerolinecolor": "#aab5ba",
+                    "showspikes": False,
+                }
+            )
+        figure["config"] = {
+            "scrollZoom": True,
+            "responsive": True,
+            "displaylogo": False,
+            "doubleClick": "reset+autosize",
+            "modeBarButtonsToRemove": ["toImage", "sendDataToCloud", "hoverClosest3d"],
+        }
+
+    def has_link(self, link_name: str) -> bool:
+        try:
+            self.robot_model.display_frame_mm(self.robot_model.home_q, link_name)
+        except (ValueError, TypeError):
+            return False
+        return True
+
+
+WORKPIECES = WorkpieceStore()
+
+
+class Handler(BaseHTTPRequestHandler):
+    simulation = CncRobotSimulation(WORKPIECES)
+
+    def log_message(self, _format: str, *args) -> None:
+        return
+
+    def do_GET(self) -> None:
+        parsed_path = unquote(urlparse(self.path).path)
+        if parsed_path == "/health":
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "robot": "KUKA KR10 R1100 sixx",
+                    "tools": {
+                        "machining": "Machining cutter",
+                        "welding": "Fronius MTB500i welding gun",
+                    },
+                    "workpiece_formats": sorted(SUPPORTED_WORKPIECE_EXTENSIONS),
+                },
+            )
+            return
+        if parsed_path in ("", "/"):
+            self.send_file(HTML_PATH, "text/html; charset=utf-8")
+            return
+        requested = (WEB_DIR / parsed_path.lstrip("/")).resolve()
+        if requested.is_file() and (requested == HTML_PATH or WEB_DIR in requested.parents):
+            self.send_file(requested)
+            return
+        self.send_error(404, "File not found")
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/upload-workpiece":
+            self.upload_workpiece(parsed)
+            return
+        if parsed.path == "/generate-cad-toolpath":
+            self.generate_cad_toolpath()
+            return
+        if parsed.path != "/solve-robot-ik":
+            self.send_error(404, "Endpoint not found")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            unit_mode = payload.get("unitMode", "metric")
+            if unit_mode not in {"metric", "imperial"}:
+                raise ValueError("unitMode must be metric or imperial.")
+            poses = payload.get("poses")
+            if not isinstance(poses, list):
+                raise ValueError("poses must be a list of XYZABC values.")
+            feed_rate = float(payload.get("feedRate", DEFAULT_FEED_MM_MIN))
+            stock = payload.get("stock")
+            mode = payload.get("mode", "machining")
+            tcp_pose = payload.get("tcpPose")
+            use_program_orientation = bool(payload.get("useProgramOrientation", False))
+            self.send_json(
+                200,
+                self.simulation.solve(
+                    poses,
+                    unit_mode,
+                    feed_rate,
+                    stock,
+                    mode,
+                    tcp_pose,
+                    use_program_orientation,
+                ),
+            )
+        except Exception as exc:
+            self.send_json(500, {"ok": False, "error": str(exc)})
+
+    def upload_workpiece(self, parsed) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_UPLOAD_BYTES:
+                raise ValueError("Upload must contain a workpiece file no larger than 64 MB.")
+            filename = parse_qs(parsed.query).get("filename", ["workpiece.step"])[0]
+            asset = WORKPIECES.import_file(filename, self.rfile.read(length))
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "assetId": asset.asset_id,
+                    "filename": asset.filename,
+                    "sizeMm": [float(value) for value in asset.size_mm],
+                    "vertices": int(len(asset.vertices_mm)),
+                    "triangles": int(len(asset.faces)),
+                    "stockSizeMm": [
+                        float(value) for value in automatic_stock_size_mm(asset)
+                    ],
+                    "recommendedTool": recommend_machining_tool(asset, "carving_3d"),
+                },
+            )
+        except Exception as exc:
+            self.send_json(400, {"ok": False, "error": str(exc)})
+
+    def generate_cad_toolpath(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            asset = WORKPIECES.get(payload.get("assetId"))
+            if asset is None:
+                raise ValueError("The imported workpiece is no longer available. Import it again.")
+            mode = payload.get("mode", "machining")
+            operation = str(payload.get("operation", "carving_3d"))
+            point_count = int(payload.get("pointCount", 120))
+            passes = int(payload.get("passes", 8))
+            tool_diameter = float(payload.get("toolDiameterMm", 6.0))
+            planner = CadToolpathPlanner(asset)
+            poses, warnings = planner.generate(
+                mode,
+                operation,
+                point_count,
+                passes,
+                tool_diameter,
+            )
+            recommendation = recommend_machining_tool(asset, operation)
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "poses": poses,
+                    "surfaceFollowing": True,
+                    "warnings": warnings,
+                    "stockSizeMm": [
+                        float(value) for value in automatic_stock_size_mm(asset)
+                    ],
+                    "recommendedTool": recommendation,
+                },
+            )
+        except Exception as exc:
+            self.send_json(400, {"ok": False, "error": str(exc)})
+
+    def send_file(self, path: Path, content_type: str | None = None) -> None:
+        data = path.read_bytes()
+        mime_type = content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", mime_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, status: int, payload: dict) -> None:
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def main() -> None:
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    url = f"http://{HOST}:{PORT}/"
+    print(f"CNC robot simulation server running at: {url}")
+    if AUTO_OPEN_BROWSER:
+        os.startfile(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("CNC robot simulation server stopped.")
+
+
+if __name__ == "__main__":
+    main()

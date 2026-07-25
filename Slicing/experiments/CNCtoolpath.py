@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 from scipy.interpolate import splprep, splev
 import trimesh
@@ -215,5 +217,6 @@ def generate_5axis_cl_path(mesh_path, num_layers=25, points_per_layer=100, smoot
     return cl_array
 
 if __name__ == "__main__":
-    mesh_path = "C:\\Users\\shish\\C-\\Slicing\\StepRobotFrames\\Adapter.stl"
+    slicing_dir = Path(__file__).resolve().parents[1]
+    mesh_path = slicing_dir / "StepRobotFrames" / "Adapter.stl"
     cl_points = generate_5axis_cl_path(mesh_path, num_layers=25, points_per_layer=100)

@@ -19,18 +19,20 @@ import trimesh
 from spatialmath import SE3
 
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+PACKAGE_DIR = Path(__file__).resolve().parent
+SLICING_DIR = PACKAGE_DIR.parent
+OUTPUT_DIR = SLICING_DIR / "outputs"
 ROBOT_URDF = (
-    SCRIPT_DIR
+    SLICING_DIR
     / "robot_models"
     / "kuka_experimental"
     / "kuka_kr10_support"
     / "urdf"
     / "kr10r1100sixx_welding_torch.urdf"
 )
-HTML_OUTPUT = SCRIPT_DIR / "Robot6DOFPathplanning.html"
-CLICK_READOUT_SCRIPT = SCRIPT_DIR / "Robot6DOFPathplanning_click_readout.js"
-WORKOBJECT_STL = SCRIPT_DIR / "Ramp.stl"
+HTML_OUTPUT = OUTPUT_DIR / "Robot6DOFPathplanning.html"
+CLICK_READOUT_SCRIPT = PACKAGE_DIR / "Robot6DOFPathplanning_click_readout.js"
+WORKOBJECT_STL = SLICING_DIR / "assets" / "workpieces" / "Ramp.stl"
 AUTO_OPEN_HTML = True
 LIVE_SERVER_HOST = "127.0.0.1"
 LIVE_SERVER_PORT = 8765
@@ -52,11 +54,27 @@ WORKOBJECT_XYZABC = np.array([620.0, 0.0, 100, 0.0, 0.0, 0], dtype=float)
 SURFACE_NORMAL_ANGLE_DEG = 20.0
 SURFACE_LINE_SPACING_MM = 25.0
 SURFACE_POINT_SPACING_MM = 15
-END_EFFECTOR_LINK = "flange"
-
-FLANGE_XYZABC_FROM_URDF = np.array([0.0, 0.0, 0.0, 0.0, 90.0, 0.0], dtype=float)
-TCP_XYZABC_FROM_FLANGE = np.array([0.0, 0.0, 100.0, 0.0, 0.0, 0.0], dtype=float)
-TCP_XYZABC_FROM_PATH = np.array([0.0, 0.0, 0.0, 0.0, 180.0, 0.0], dtype=float)
+FLANGE_LINK = "flange"
+TOOL_MOUNT_LINK = "tool0"
+TOOL_LINK = "fronius_mtb500i"
+END_EFFECTOR_LINK = "welding_tcp"
+IK_END_LINK = FLANGE_LINK
+TORCH_WIRE_AXIS_FROM_TOOL_MOUNT_DEG = -54.0
+TORCH_ANGLE_FROM_SURFACE_NORMAL_DEG = 60.0
+TCP_XYZABC_FROM_TOOL_MOUNT = np.array(
+    [
+        85.514587,
+        0.0,
+        451.850464,
+        0.0,
+        TORCH_WIRE_AXIS_FROM_TOOL_MOUNT_DEG - TORCH_ANGLE_FROM_SURFACE_NORMAL_DEG,
+        0.0,
+    ],
+    dtype=float,
+)
+TCP_XYZABC_FROM_PATH = np.zeros(6, dtype=float)
+WORLD_UP_AXIS = np.array([0.0, 0.0, 1.0], dtype=float)
+ROBOT_BASE_ORIGIN_MM = np.zeros(3, dtype=float)
 TOOL_STANDOFF_MM = 100.0
 MAX_IK_FRAMES = 35
 
@@ -98,6 +116,28 @@ def abc_rotation_matrix(abc_deg) -> np.ndarray:
     return rotation_z(a) @ rotation_y(b) @ rotation_x(c)
 
 
+def outward_tcp_frame_mm(origin_mm, robot_origin_mm=ROBOT_BASE_ORIGIN_MM) -> np.ndarray:
+    origin = np.asarray(origin_mm, dtype=float)
+    robot_origin = np.asarray(robot_origin_mm, dtype=float)
+    if origin.shape != (3,) or robot_origin.shape != (3,):
+        raise ValueError("TCP and robot origins must each contain XYZ values.")
+    x_axis = origin - robot_origin
+    x_axis[2] = 0.0
+    length = float(np.linalg.norm(x_axis))
+    if length < 1e-12:
+        x_axis = np.array([1.0, 0.0, 0.0], dtype=float)
+    else:
+        x_axis /= length
+    z_axis = WORLD_UP_AXIS.copy()
+    y_axis = np.cross(z_axis, x_axis)
+    frame = np.eye(4)
+    frame[:3, 0] = x_axis
+    frame[:3, 1] = y_axis
+    frame[:3, 2] = z_axis
+    frame[:3, 3] = origin
+    return frame
+
+
 def rotation_x(angle: float) -> np.ndarray:
     cosine = float(np.cos(angle))
     sine = float(np.sin(angle))
@@ -130,8 +170,10 @@ class RobotModel:
         self.robot = self.load_robot()
         self.home_q = self.joint_values(self.home_q_deg)
         self.target_q = self.joint_values(self.target_q_deg)
-        self.flange_from_urdf_mm = self.make_flange_from_urdf_mm()
-        self.tcp_from_flange_mm = self.make_tcp_from_flange_mm()
+        self.tcp_from_ik_end_mm = (
+            np.linalg.inv(self.fk_mm(self.home_q, IK_END_LINK))
+            @ self.tcp_frame_mm(self.home_q)
+        )
 
     def load_robot(self):
         if not self.urdf_path.exists():
@@ -153,24 +195,22 @@ class RobotModel:
         return self.frame_m_to_mm(self.fk(q, link_name))
 
     def urdf_flange_frame_mm(self, q: np.ndarray) -> np.ndarray:
-        return self.fk_mm(q, END_EFFECTOR_LINK)
+        return self.fk_mm(q, FLANGE_LINK)
 
     def flange_frame_mm(self, q: np.ndarray) -> np.ndarray:
-        return self.urdf_flange_frame_mm(q) @ self.flange_from_urdf_mm
+        return self.urdf_flange_frame_mm(q)
 
     def tcp_frame_mm(self, q: np.ndarray) -> np.ndarray:
-        return self.flange_frame_mm(q) @ self.tcp_from_flange_mm
+        return self.fk_mm(q, END_EFFECTOR_LINK)
 
     def display_frame_mm(self, q: np.ndarray, link_name: str) -> np.ndarray:
-        if link_name.lower() == END_EFFECTOR_LINK.lower():
-            return self.flange_frame_mm(q)
         return self.fk_mm(q, link_name)
 
-    def make_flange_from_urdf_mm(self) -> np.ndarray:
-        return xyzabc_frame_mm(FLANGE_XYZABC_FROM_URDF)
+    def visual_frame_mm(self, q: np.ndarray, link_name: str) -> np.ndarray:
+        return self.fk_mm(q, link_name)
 
-    def make_tcp_from_flange_mm(self) -> np.ndarray:
-        return xyzabc_frame_mm(TCP_XYZABC_FROM_FLANGE)
+    def generated_visual_meshes(self):
+        return []
 
     def frame_m_to_mm(self, frame_m: np.ndarray) -> np.ndarray:
         frame_mm = np.asarray(frame_m, dtype=float).copy()
@@ -228,13 +268,18 @@ class RobotModel:
     def frame_links(self) -> list[tuple[str, float]]:
         links = []
         for link in self.robot.links:
-            if link.name.lower() == "tool0":
+            if link.name.lower() in {TOOL_MOUNT_LINK.lower(), TOOL_LINK.lower()}:
                 continue
             try:
                 self.fk(self.home_q, link.name)
             except (ValueError, TypeError):
                 continue
-            length = FLANGE_FRAME_LENGTH_MM if link.name.lower() == "flange" else ROBOT_FRAME_LENGTH_MM
+            if link.name.lower() == END_EFFECTOR_LINK.lower():
+                length = TCP_FRAME_LENGTH_MM
+            elif link.name.lower() == FLANGE_LINK.lower():
+                length = FLANGE_FRAME_LENGTH_MM
+            else:
+                length = ROBOT_FRAME_LENGTH_MM
             links.append((link.name, length))
         return links
 
@@ -247,11 +292,17 @@ class RobotModel:
         q_values = []
         seed = self.home_q.copy()
         for index, tcp_target_frame_mm in enumerate(target_frames_mm):
-            flange_target_frame_mm = tcp_target_frame_mm @ np.linalg.inv(self.tcp_from_flange_mm)
-            urdf_flange_target_frame_mm = flange_target_frame_mm @ np.linalg.inv(self.flange_from_urdf_mm)
-            urdf_flange_target_frame_m = self.frame_mm_to_m(urdf_flange_target_frame_mm)
-            q, position_error_m, rotation_error = self.solve_ik(urdf_flange_target_frame_m, seed)
-            position_error_mm = position_error_m * MM_PER_METER
+            ik_target_frame_mm = tcp_target_frame_mm @ np.linalg.inv(self.tcp_from_ik_end_mm)
+            ik_target_frame_m = self.frame_mm_to_m(ik_target_frame_mm)
+            q, _, _ = self.solve_ik(ik_target_frame_m, seed)
+            actual_tcp_frame_mm = self.tcp_frame_mm(q)
+            position_error_mm = float(
+                np.linalg.norm(actual_tcp_frame_mm[:3, 3] - tcp_target_frame_mm[:3, 3])
+            )
+            rotation_error = self.rotation_error_deg(
+                actual_tcp_frame_mm[:3, :3],
+                tcp_target_frame_mm[:3, :3],
+            )
             if position_error_mm > 50.0:
                 print(
                     f"Warning: IK frame {index} position error is {position_error_mm:.1f} mm; "
@@ -274,6 +325,8 @@ class RobotModel:
                 best_q = q
                 best_position_error = position_error
                 best_rotation_error = rotation_error
+            if position_error < 1e-4 and rotation_error < 0.05:
+                return q, position_error, rotation_error
 
         if best_position_error * MM_PER_METER > IK_RECOVERY_ERROR_MM:
             for candidate_deg in IK_RECOVERY_SEEDS_DEG:
@@ -290,16 +343,16 @@ class RobotModel:
     ) -> tuple[np.ndarray, float, float, float]:
         solution = self.robot.ikine_LM(
             SE3(target_frame),
-            end=END_EFFECTOR_LINK,
+            end=IK_END_LINK,
             q0=candidate,
-            ilimit=150,
-            slimit=50,
-            tol=1e-6,
+            ilimit=500,
+            slimit=100,
+            tol=1e-9,
             joint_limits=True,
-            method="sugihara",
+            method="chan",
         )
         q = self.wrapped_joints(solution.q)
-        actual = self.robot.fkine(q, end=END_EFFECTOR_LINK).A
+        actual = self.robot.fkine(q, end=IK_END_LINK).A
         position_error = float(np.linalg.norm(actual[:3, 3] - target_frame[:3, 3]))
         rotation_error = self.rotation_error_deg(actual[:3, :3], target_frame[:3, :3])
         score = self.ik_score(q, seed, position_error, rotation_error)
@@ -582,7 +635,8 @@ class SurfacePath:
         self.frames = self.make_frames()
 
     def selected_surface_normal(self, face_normals: np.ndarray, face_areas: np.ndarray) -> np.ndarray:
-        return self.normalize(np.sum(face_normals * face_areas[:, None], axis=0))
+        normal = self.normalize(np.sum(face_normals * face_areas[:, None], axis=0))
+        return -normal if float(np.dot(normal, WORLD_UP_AXIS)) < 0.0 else normal
 
     def sampled_frames(self, max_count: int) -> list[np.ndarray]:
         if len(self.frames) <= max_count:
@@ -595,7 +649,7 @@ class SurfacePath:
         tcp_from_path = xyzabc_frame_mm(TCP_XYZABC_FROM_PATH)
         for frame in self.sampled_frames(max_count):
             target = frame.copy()
-            target[:3, 3] = target[:3, 3] + target[:3, 2] * standoff
+            target[:3, 3] = target[:3, 3] + self.normal * standoff
             target = target @ tcp_from_path
             frames.append(target)
         return frames
@@ -661,9 +715,8 @@ class SurfacePath:
         frames = []
         if len(self.points) == 0:
             return frames
-        for index, point in enumerate(self.points):
-            tangent = self.point_tangent(index)
-            frames.append(self.frame_from_axes(point, tangent, self.normal))
+        for point in self.points:
+            frames.append(outward_tcp_frame_mm(point))
         return frames
 
     def point_tangent(self, index: int) -> np.ndarray:
@@ -815,6 +868,7 @@ class RobotHtmlSimulator:
 
     def write(self) -> Path:
         figure = self.figure()
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
         pio.write_html(
             figure,
             file=self.output_path,
@@ -849,7 +903,12 @@ class RobotHtmlSimulator:
     def add_robot_mesh_traces(self, traces: list[go.BaseTraceType]) -> None:
         for link_name, mesh_path, color in self.robot_model.visual_links():
             mesh = self.load_mesh(mesh_path)
-            transform = self.robot_model.fk_mm(self.initial_robot_q(), link_name)
+            transform = self.robot_model.visual_frame_mm(self.initial_robot_q(), link_name)
+            self.meshes.append((link_name, mesh))
+            traces.append(self.mesh_trace(mesh, transform, color, link_name))
+            self.animated_trace_indices.append(len(traces) - 1)
+        for link_name, mesh, color in self.robot_model.generated_visual_meshes():
+            transform = self.robot_model.visual_frame_mm(self.initial_robot_q(), link_name)
             self.meshes.append((link_name, mesh))
             traces.append(self.mesh_trace(mesh, transform, color, link_name))
             self.animated_trace_indices.append(len(traces) - 1)
@@ -922,7 +981,7 @@ class RobotHtmlSimulator:
     def robot_frame_traces(self, q: np.ndarray) -> list[go.BaseTraceType]:
         traces: list[go.BaseTraceType] = []
         for link_name, mesh in self.meshes:
-            transform = self.robot_model.fk_mm(q, link_name)
+            transform = self.robot_model.visual_frame_mm(q, link_name)
             traces.append(self.mesh_frame_trace(mesh, transform))
         for link_name, length in self.frame_links:
             transform = self.robot_model.display_frame_mm(q, link_name)
@@ -1012,14 +1071,15 @@ class RobotHtmlSimulator:
         traces = []
         for suffix, direction, color in axes:
             end = origin + direction * length
+            is_x_axis = suffix == "X"
             traces.append(
                 go.Scatter3d(
                     x=[origin[0], end[0]],
                     y=[origin[1], end[1]],
                     z=[origin[2], end[2]],
-                    mode="lines+markers",
+                    mode="lines+markers" if is_x_axis else "lines",
                     line=dict(color=color, width=FRAME_AXIS_LINE_WIDTH),
-                    marker=dict(size=FRAME_AXIS_MARKER_SIZE, color=color),
+                    marker=dict(size=[FRAME_AXIS_MARKER_SIZE + 2, 0], color=color),
                     name=f"{prefix} {suffix}",
                     customdata=[self.frame_customdata(prefix, transform), self.frame_customdata(prefix, transform)],
                     hovertemplate=self.pose_hover_template(f"{prefix} {suffix}"),
@@ -1037,14 +1097,15 @@ class RobotHtmlSimulator:
             ("Z", transform[:3, 2], "blue"),
         ):
             end = origin + direction * length
+            is_x_axis = suffix == "X"
             traces.append(
                 go.Scatter3d(
                     x=[origin[0], end[0]],
                     y=[origin[1], end[1]],
                     z=[origin[2], end[2]],
-                    mode="lines+markers",
+                    mode="lines+markers" if is_x_axis else "lines",
                     line=dict(color=color, width=FRAME_AXIS_LINE_WIDTH),
-                    marker=dict(size=FRAME_AXIS_MARKER_SIZE, color=color),
+                    marker=dict(size=[FRAME_AXIS_MARKER_SIZE + 2, 0], color=color),
                     name=f"Frame {suffix}",
                     customdata=[self.frame_customdata("Animated frame", transform), self.frame_customdata("Animated frame", transform)],
                     hovertemplate=self.pose_hover_template(f"Frame {suffix}"),
@@ -1223,8 +1284,8 @@ class LiveSimulationServer:
                 if parsed_path in ("", "/"):
                     self.send_html(owner.output_path)
                     return
-                requested = (SCRIPT_DIR / parsed_path.lstrip("/")).resolve()
-                if requested == owner.output_path or requested.is_file() and SCRIPT_DIR in requested.parents:
+                requested = (OUTPUT_DIR / parsed_path.lstrip("/")).resolve()
+                if requested == owner.output_path or requested.is_file() and OUTPUT_DIR in requested.parents:
                     self.send_file(requested)
                     return
                 self.send_error(404, "File not found")
@@ -1300,8 +1361,7 @@ class LiveSimulationServer:
 def main() -> None:
     print(f"WCS XYZABC: {WCS_XYZABC}")
     print(f"Workobject XYZABC relative to WCS: {WORKOBJECT_XYZABC}")
-    print(f"Flange XYZABC from URDF: {FLANGE_XYZABC_FROM_URDF}")
-    print(f"TCP XYZABC from flange: {TCP_XYZABC_FROM_FLANGE}")
+    print(f"TCP XYZABC from tool mount: {TCP_XYZABC_FROM_TOOL_MOUNT}")
     print(f"TCP XYZABC from path:   {TCP_XYZABC_FROM_PATH}")
 
     robot_model = RobotModel(ROBOT_URDF, ROBOT_HOME_Q_DEG, ROBOT_TARGET_Q_DEG)

@@ -1,0 +1,1370 @@
+'use strict';
+
+const materials = {
+  metric: [
+    {name: 'Aluminum', cuttingSpeed: 250, chipLoad: 0.05},
+    {name: 'Mild Steel', cuttingSpeed: 90, chipLoad: 0.03},
+    {name: 'Stainless Steel', cuttingSpeed: 55, chipLoad: 0.02},
+    {name: 'Plastic', cuttingSpeed: 180, chipLoad: 0.08},
+    {name: 'Wood', cuttingSpeed: 300, chipLoad: 0.12},
+    {name: 'Custom', cuttingSpeed: 120, chipLoad: 0.04}
+  ],
+  imperial: [
+    {name: 'Aluminum', cuttingSpeed: 820, chipLoad: 0.002},
+    {name: 'Mild Steel', cuttingSpeed: 295, chipLoad: 0.0012},
+    {name: 'Stainless Steel', cuttingSpeed: 180, chipLoad: 0.0008},
+    {name: 'Plastic', cuttingSpeed: 590, chipLoad: 0.003},
+    {name: 'Wood', cuttingSpeed: 985, chipLoad: 0.005},
+    {name: 'Custom', cuttingSpeed: 400, chipLoad: 0.0015}
+  ]
+};
+
+const defaults = {
+  metric: {
+    material: 'Aluminum',
+    toolDiameter: 10,
+    flutes: 2,
+    axialDepth: 4,
+    radialDepth: 2,
+    startPose: [-100, -120, 40, 0, 0, 0],
+    endPose: [100, 120, 40, 0, 0, 0],
+    workpiecePose: [950, 0, 220, 0, 0, 0],
+    stockSize: [320, 360, 80],
+    pathWidth: 240,
+    machiningTcp: [300, 0, 0, 0, -90, 0],
+    weldingTcp: [451.850464, 0, -85.514587, 0, -24, 0]
+  },
+  imperial: {
+    material: 'Aluminum',
+    toolDiameter: 0.375,
+    flutes: 2,
+    axialDepth: 0.15,
+    radialDepth: 0.075,
+    startPose: [-3.94, -4.72, 1.57, 0, 0, 0],
+    endPose: [3.94, 4.72, 1.57, 0, 0, 0],
+    workpiecePose: [37.40, 0, 8.66, 0, 0, 0],
+    stockSize: [12.60, 14.17, 3.15],
+    pathWidth: 9.45,
+    machiningTcp: [11.811, 0, 0, 0, -90, 0],
+    weldingTcp: [17.789, 0, -3.367, 0, -24, 0]
+  }
+};
+
+const state = {
+  mode: 'machining',
+  unitMode: 'metric',
+  workpieceAssetId: null,
+  workpieceFilename: null,
+  workpieceFrame: null,
+  surfaceFollowing: false,
+  program: [],
+  robotFrames: [],
+  figureFrameCount: 0,
+  playIndex: 0,
+  playTimer: null,
+  playing: false,
+  dirty: true,
+  metrics: null,
+  messages: []
+};
+
+const byId = (id) => document.getElementById(id);
+
+const els = {
+  operationMode: byId('operationMode'),
+  toolType: byId('toolType'),
+  material: byId('material'),
+  toolDiameter: byId('toolDiameter'),
+  flutes: byId('flutes'),
+  cuttingSpeed: byId('cuttingSpeed'),
+  chipLoad: byId('chipLoad'),
+  axialDepth: byId('axialDepth'),
+  radialDepth: byId('radialDepth'),
+  rpm: byId('rpm'),
+  feedRate: byId('feedRate'),
+  mrr: byId('mrr'),
+  feedUnit: byId('feedUnit'),
+  mrrUnit: byId('mrrUnit'),
+  rpmFormula: byId('rpmFormula'),
+  calcStatus: byId('calcStatus'),
+  serverStatus: byId('serverStatus'),
+  serverStatusText: byId('serverStatusText'),
+  pathType: byId('pathType'),
+  pathPoints: byId('pathPoints'),
+  pathPasses: byId('pathPasses'),
+  pathWidth: byId('pathWidth'),
+  pathSummary: byId('pathSummary'),
+  robotStatus: byId('robotStatus'),
+  robotStatusDot: byId('robotStatusDot'),
+  realRobotViewer: byId('realRobotViewer'),
+  computeRobot: byId('computeRobot'),
+  playPath: byId('playPath'),
+  timeline: byId('timeline'),
+  frameCounter: byId('frameCounter'),
+  playbackSpeed: byId('playbackSpeed'),
+  programBody: byId('programBody'),
+  messageList: byId('messageList'),
+  showFrames: byId('showFrames'),
+  showToolpath: byId('showToolpath'),
+  showStock: byId('showStock')
+};
+
+Object.assign(els, {
+  weldingProcess: byId('weldingProcess'),
+  weldingMaterial: byId('weldingMaterial'),
+  wireDiameter: byId('wireDiameter'),
+  wireFeedSpeed: byId('wireFeedSpeed'),
+  weldTravelSpeed: byId('weldTravelSpeed'),
+  weldVoltage: byId('weldVoltage'),
+  weldCurrent: byId('weldCurrent'),
+  shieldingGas: byId('shieldingGas'),
+  gasFlow: byId('gasFlow'),
+  workpieceFile: byId('workpieceFile'),
+  uploadWorkpiece: byId('uploadWorkpiece'),
+  workpieceStatus: byId('workpieceStatus')
+});
+els.autoToolSelection = byId('autoToolSelection');
+els.autoStockSize = byId('autoStockSize');
+
+const poseAxes = ['X', 'Y', 'Z', 'A', 'B', 'C'];
+const startPoseInputs = poseAxes.map((axis) => byId(`start${axis}`));
+const endPoseInputs = poseAxes.map((axis) => byId(`end${axis}`));
+const workpiecePoseInputs = poseAxes.map((axis) => byId(`workpiece${axis}`));
+const tcpPoseInputs = poseAxes.map((axis) => byId(`tcp${axis}`));
+const stockSizeInputs = ['X', 'Y', 'Z'].map((axis) => byId(`stockSize${axis}`));
+const simulationInputs = [
+  els.pathType,
+  els.pathPoints,
+  els.pathPasses,
+  els.pathWidth,
+  els.autoToolSelection,
+  els.autoStockSize,
+  ...startPoseInputs,
+  ...endPoseInputs,
+  ...workpiecePoseInputs,
+  ...tcpPoseInputs,
+  ...stockSizeInputs
+];
+
+function setUnitMode(mode) {
+  state.unitMode = mode;
+  document.querySelectorAll('[data-unit-mode]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.unitMode === mode);
+  });
+  populateMaterials();
+  applyDefaults();
+  updateUnitLabels();
+  calculate();
+  markProgramDirty('Units changed. Compute the robot program again.');
+}
+
+function setOperationMode(mode, resetTool = true) {
+  if (!['machining', 'welding'].includes(mode)) {
+    return;
+  }
+  state.mode = mode;
+  els.operationMode.value = mode;
+  document.querySelectorAll('[data-mode-panel]').forEach((panel) => {
+    panel.hidden = panel.dataset.modePanel !== mode;
+  });
+  document.querySelectorAll('[data-machining-only]').forEach((element) => {
+    element.hidden = mode !== 'machining';
+  });
+  const welding = mode === 'welding';
+  byId('brandSubtitle').textContent = welding
+    ? 'Welding parameters, seam programming, inverse kinematics, and robot playback'
+    : 'Machining parameters, 6-axis programming, inverse kinematics, and robot playback';
+  byId('activeToolLabel').textContent = welding
+    ? 'KUKA KR10 R1100 sixx + Fronius MTB500i'
+    : 'KUKA KR10 R1100 sixx + Machining cutter';
+  byId('workcellTitle').textContent = welding ? 'Robot Welding Cell' : 'Robot Machining Cell';
+  byId('metricCycleLabel').textContent = welding ? 'Weld Cycle' : 'Cut Cycle';
+  byId('tcpToolStatus').textContent = welding
+    ? 'Fronius wire-tip TCP; nozzle leans 60 deg toward TCP +X'
+    : 'Machining cutter tip TCP';
+  byId('computeText').textContent = welding ? 'Compute Welding Program' : 'Compute Machining Program';
+  setPathOptions(mode);
+  if (resetTool) {
+    const preset = defaults[state.unitMode];
+    setInputValues(tcpPoseInputs, welding ? preset.weldingTcp : preset.machiningTcp);
+  }
+  calculateActiveProcess();
+  markProgramDirty(`${welding ? 'Welding' : 'Machining'} mode selected. Compute the robot program.`);
+}
+
+function setPathOptions(mode) {
+  const selected = els.pathType.value;
+  const options = mode === 'welding'
+    ? [
+        ['seam_line', 'Projected Line Seam'],
+        ['seam_curve', 'Projected Curved Seam'],
+        ['seam_contour', 'Surface Contour Seam']
+      ]
+    : [
+        ['carving_3d', '3D Surface Carving'],
+        ['surface_milling', 'Surface Milling'],
+        ['clearing', 'Stock Clearing / Roughing'],
+        ['contour', 'Contour Milling'],
+        ['drilling', 'Drilling Cycle']
+      ];
+  els.pathType.replaceChildren(...options.map(([value, label]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }));
+  els.pathType.value = options.some(([value]) => value === selected) ? selected : options[0][0];
+}
+
+function populateMaterials() {
+  els.material.replaceChildren();
+  materials[state.unitMode].forEach((material) => {
+    const option = document.createElement('option');
+    option.value = material.name;
+    option.textContent = material.name;
+    els.material.appendChild(option);
+  });
+}
+
+function applyDefaults() {
+  const preset = defaults[state.unitMode];
+  resetCalculator();
+  els.pathType.value = state.mode === 'welding' ? 'seam_line' : 'carving_3d';
+  els.pathPoints.value = 90;
+  els.pathPasses.value = 8;
+  els.pathWidth.value = preset.pathWidth;
+  setInputValues(startPoseInputs, preset.startPose);
+  setInputValues(endPoseInputs, preset.endPose);
+  setInputValues(workpiecePoseInputs, preset.workpiecePose);
+  setInputValues(tcpPoseInputs, state.mode === 'welding' ? preset.weldingTcp : preset.machiningTcp);
+  setInputValues(stockSizeInputs, preset.stockSize);
+  resetWeldingInputs();
+  els.showFrames.checked = true;
+  els.showToolpath.checked = true;
+  els.showStock.checked = true;
+  generateProgram();
+}
+
+function resetCalculator() {
+  const preset = defaults[state.unitMode];
+  els.material.value = preset.material;
+  els.toolDiameter.value = preset.toolDiameter;
+  els.flutes.value = preset.flutes;
+  els.axialDepth.value = preset.axialDepth;
+  els.radialDepth.value = preset.radialDepth;
+  applyMaterialPreset();
+}
+
+function updateUnitLabels() {
+  const metric = state.unitMode === 'metric';
+  document.querySelectorAll('[data-unit-for="length"]').forEach((label) => {
+    label.textContent = metric ? 'mm' : 'in';
+  });
+  byId('speedUnit').textContent = metric ? 'm/min' : 'SFM';
+  byId('chipUnit').textContent = metric ? 'mm/tooth' : 'IPT';
+  els.feedUnit.textContent = metric ? 'mm/min' : 'IPM';
+  els.mrrUnit.textContent = metric ? 'mm3/min' : 'in3/min';
+  byId('wireFeedUnit').textContent = metric ? 'm/min' : 'in/min';
+  byId('weldTravelUnit').textContent = metric ? 'mm/min' : 'in/min';
+  els.rpmFormula.textContent = metric
+    ? 'RPM = (1000 x Vc) / (pi x D)'
+    : 'RPM = (12 x SFM) / (pi x D)';
+}
+
+function resetWeldingInputs() {
+  els.weldingProcess.value = 'gmaw';
+  els.weldingMaterial.value = 'steel';
+  els.wireDiameter.value = state.unitMode === 'metric' ? 1.2 : 0.047;
+  els.wireFeedSpeed.value = state.unitMode === 'metric' ? 8 : 315;
+  els.weldTravelSpeed.value = state.unitMode === 'metric' ? 500 : 19.7;
+  els.weldVoltage.value = 24;
+  els.weldCurrent.value = 220;
+  els.shieldingGas.value = 'Ar / CO2 82/18';
+  els.gasFlow.value = 16;
+  calculateWelding();
+}
+
+function calculateActiveProcess() {
+  if (state.mode === 'welding') {
+    calculateWelding();
+  } else {
+    calculate();
+  }
+}
+
+function calculateWelding() {
+  const diameterInput = numericValue(els.wireDiameter);
+  const wireFeedInput = numericValue(els.wireFeedSpeed);
+  const travelInput = numericValue(els.weldTravelSpeed);
+  const voltage = numericValue(els.weldVoltage);
+  const current = numericValue(els.weldCurrent);
+  const values = [diameterInput, wireFeedInput, travelInput, voltage, current];
+  if (values.some((value) => !Number.isFinite(value) || value <= 0)) {
+    byId('weldingCalcStatus').textContent = 'Enter positive wire, speed, voltage, and current values.';
+    return;
+  }
+  const metric = state.unitMode === 'metric';
+  const diameterMm = metric ? diameterInput : diameterInput * 25.4;
+  const wireFeedMmMin = metric ? wireFeedInput * 1000 : wireFeedInput * 25.4;
+  const travelMmMin = metric ? travelInput : travelInput * 25.4;
+  const efficiency = {gmaw: 0.8, gtaw: 0.6, laser: 0.9}[els.weldingProcess.value] || 0.8;
+  const densityKgMm3 = {steel: 7.85e-6, stainless: 7.9e-6, aluminum: 2.7e-6}[els.weldingMaterial.value] || 7.85e-6;
+  const arcPowerKw = voltage * current / 1000;
+  const heatInputKjMm = voltage * current * 60 * efficiency / (1000 * travelMmMin);
+  const wireAreaMm2 = Math.PI * diameterMm * diameterMm / 4;
+  const depositionKgH = wireAreaMm2 * wireFeedMmMin * densityKgMm3 * 60;
+  byId('arcPower').textContent = formatNumber(arcPowerKw, 2);
+  byId('heatInput').textContent = formatNumber(heatInputKjMm, 3);
+  byId('depositionRate').textContent = formatNumber(depositionKgH, 2);
+  byId('weldingCalcStatus').textContent = '';
+}
+
+function applyMaterialPreset() {
+  const material = materials[state.unitMode].find((item) => item.name === els.material.value);
+  if (!material) {
+    return;
+  }
+  els.cuttingSpeed.value = material.cuttingSpeed;
+  els.chipLoad.value = material.chipLoad;
+  calculate();
+}
+
+function calculate() {
+  const diameter = numericValue(els.toolDiameter);
+  const flutes = numericValue(els.flutes);
+  const speed = numericValue(els.cuttingSpeed);
+  const chip = numericValue(els.chipLoad);
+  const ap = numericValue(els.axialDepth);
+  const ae = numericValue(els.radialDepth);
+  const values = [diameter, flutes, speed, chip, ap, ae];
+
+  if (values.some((value) => !Number.isFinite(value) || value <= 0)) {
+    els.calcStatus.textContent = 'All machining inputs must be greater than zero.';
+    setOutputs(0, 0, 0);
+    return;
+  }
+
+  const rpm = state.unitMode === 'metric'
+    ? (1000 * speed) / (Math.PI * diameter)
+    : (12 * speed) / (Math.PI * diameter);
+  const feed = rpm * flutes * chip;
+  const mrr = feed * ap * ae;
+  els.calcStatus.textContent = '';
+  setOutputs(rpm, feed, mrr);
+}
+
+function setOutputs(rpm, feed, mrr) {
+  els.rpm.textContent = formatNumber(rpm, 0);
+  els.feedRate.textContent = formatNumber(feed, state.unitMode === 'metric' ? 0 : 2);
+  els.mrr.textContent = formatNumber(mrr, state.unitMode === 'metric' ? 0 : 3);
+  els.feedRate.dataset.rawValue = String(feed);
+}
+
+function generateProgram() {
+  const start = readValues(startPoseInputs);
+  const end = readValues(endPoseInputs);
+  const workpiecePose = readValues(workpiecePoseInputs);
+  const requestedPoints = clampInteger(numericValue(els.pathPoints), 2, 1000);
+  const passes = clampInteger(numericValue(els.pathPasses), 2, 60);
+  const width = numericValue(els.pathWidth);
+
+  if (!start || !end || !workpiecePose || !Number.isFinite(width) || width <= 0) {
+    setRobotStatus('Enter valid program poses, workpiece XYZABC, and path width.', 'error');
+    return false;
+  }
+
+  els.pathPoints.value = requestedPoints;
+  els.pathPasses.value = passes;
+  let poses;
+  switch (els.pathType.value) {
+    case 'seam_line':
+      poses = generateLinePath(start, end, requestedPoints);
+      break;
+    case 'seam_curve':
+      poses = generateCurvedPath(start, end, requestedPoints, width);
+      break;
+    case 'seam_contour':
+    case 'contour':
+      poses = generateRectanglePath(start, end, requestedPoints);
+      break;
+    case 'drilling':
+      poses = generateDrillingPath(start, end, passes);
+      break;
+    case 'surface_milling':
+    case 'clearing':
+    case 'carving_3d':
+    default:
+      poses = generateRasterPath(start, end, requestedPoints, passes);
+      break;
+  }
+  poses = poses.map((pose) => transformPoseByFrame(pose, workpiecePose));
+  poses = orientPosesForTcp(poses);
+  state.program = poses.map((pose, index) => ({
+    index,
+    pose
+  }));
+  state.surfaceFollowing = false;
+  const travel = cartesianTravel(state.program.map((frame) => frame.pose));
+  els.pathSummary.textContent =
+    `${state.program.length} poses | ${formatNumber(travel, 1)} ${state.unitMode === 'metric' ? 'mm' : 'in'} | TCP X outward, Z up`;
+  return true;
+}
+
+async function generateCadProgram() {
+  if (!state.workpieceAssetId) {
+    return;
+  }
+  const workpiecePose = readValues(workpiecePoseInputs);
+  if (!workpiecePose) {
+    throw new Error('Workpiece XYZABC must contain six valid values.');
+  }
+  const diameter = numericValue(els.toolDiameter);
+  const toolDiameterMm = state.unitMode === 'metric' ? diameter : diameter * 25.4;
+  const response = await fetch('/generate-cad-toolpath', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      assetId: state.workpieceAssetId,
+      mode: state.mode,
+      operation: els.pathType.value,
+      pointCount: clampInteger(numericValue(els.pathPoints), 8, 1000),
+      passes: clampInteger(numericValue(els.pathPasses), 1, 30),
+      toolDiameterMm,
+      autoToolSelection: els.autoToolSelection.checked
+    })
+  });
+  const payload = await response.json();
+  if (!response.ok || !payload.ok) {
+    throw new Error(payload.error || 'CAD toolpath generation failed.');
+  }
+  const localPoses = state.unitMode === 'metric'
+    ? payload.poses
+    : payload.poses.map((pose) => [
+        pose[0] / 25.4,
+        pose[1] / 25.4,
+        pose[2] / 25.4,
+        ...pose.slice(3)
+      ]);
+  const transformed = localPoses.map((pose) => transformPoseByFrame(pose, workpiecePose));
+  state.program = transformed.map((pose, index) => ({index, pose}));
+  state.surfaceFollowing = Boolean(payload.surfaceFollowing);
+  if (els.autoStockSize.checked) {
+    applyAutomaticStock(payload.stockSizeMm);
+  }
+  if (state.mode === 'machining' && els.autoToolSelection.checked) {
+    applyToolRecommendation(payload.recommendedTool);
+  }
+  (payload.warnings || []).forEach((warning) => logMessage(warning, 'warning'));
+  const travel = cartesianTravel(state.program.map((frame) => frame.pose));
+  els.pathSummary.textContent =
+    `${state.program.length} surface poses | ${formatNumber(travel, 1)} ${state.unitMode === 'metric' ? 'mm' : 'in'}`;
+  byId('strategyStatus').textContent =
+    `${state.workpieceFilename} | ${els.pathType.options[els.pathType.selectedIndex].text}`;
+}
+
+function applyAutomaticStock(sizeMm) {
+  if (!Array.isArray(sizeMm) || sizeMm.length !== 3) {
+    return;
+  }
+  const values = state.unitMode === 'metric'
+    ? sizeMm
+    : sizeMm.map((value) => value / 25.4);
+  setInputValues(stockSizeInputs, values.map((value) => Number(value.toFixed(3))));
+}
+
+function applyToolRecommendation(recommendation) {
+  if (!recommendation) {
+    return;
+  }
+  els.toolType.value = recommendation.type;
+  const diameter = state.unitMode === 'metric'
+    ? recommendation.diameterMm
+    : recommendation.diameterMm / 25.4;
+  els.toolDiameter.value = Number(diameter.toFixed(state.unitMode === 'metric' ? 2 : 3));
+  els.flutes.value = recommendation.flutes;
+  byId('toolRecommendation').textContent =
+    `${recommendation.label}, ${formatNumber(diameter, state.unitMode === 'metric' ? 2 : 3)} ${state.unitMode === 'metric' ? 'mm' : 'in'}, ${recommendation.flutes} flutes`;
+  calculate();
+}
+
+function generateCurvedPath(start, end, count, width) {
+  return Array.from({length: count}, (_, index) => {
+    const progress = index / (count - 1);
+    const pose = interpolatePose(start, end, progress);
+    pose[1] += Math.sin(progress * Math.PI * 2) * width * 0.18;
+    return pose;
+  });
+}
+
+function generateDrillingPath(start, end, gridSize) {
+  const poses = [];
+  const count = Math.max(2, Math.min(6, gridSize));
+  for (let row = 0; row < count; row++) {
+    for (let column = 0; column < count; column++) {
+      const x = lerp(start[0], end[0], column / (count - 1));
+      const y = lerp(start[1], end[1], row / (count - 1));
+      const surfaceZ = lerp(start[2], end[2], row / (count - 1));
+      const template = interpolatePose(start, end, (row * count + column) / (count * count - 1));
+      poses.push(
+        [x, y, surfaceZ + 18, ...template.slice(3)],
+        [x, y, surfaceZ, ...template.slice(3)],
+        [x, y, surfaceZ - Math.max(5, numericValue(els.axialDepth)), ...template.slice(3)],
+        [x, y, surfaceZ + 18, ...template.slice(3)]
+      );
+    }
+  }
+  return poses;
+}
+
+function transformPoseByFrame(pose, framePose) {
+  const rotation = rotationFromAbc(framePose.slice(3));
+  const local = pose.slice(0, 3);
+  const transformed = rotation.map((row, axis) =>
+    dot(row, local) + framePose[axis]
+  );
+  const localRotation = rotationFromAbc(pose.slice(3));
+  const composedRotation = multiplyRotation(rotation, localRotation);
+  return [...transformed, ...abcFromRotation(composedRotation)];
+}
+
+function multiplyRotation(left, right) {
+  return left.map((row) =>
+    right[0].map((_value, column) =>
+      row.reduce((sum, value, index) => sum + value * right[index][column], 0)
+    )
+  );
+}
+
+function generateLinePath(start, end, count) {
+  return Array.from({length: count}, (_, index) => interpolatePose(start, end, index / (count - 1)));
+}
+
+function generateRasterPath(start, end, requestedCount, passes) {
+  passes = Math.min(passes, Math.floor(requestedCount / 2));
+  const basePointsPerPass = Math.floor(requestedCount / passes);
+  const extraPoints = requestedCount % passes;
+  const poses = [];
+  for (let row = 0; row < passes; row++) {
+    const pointsPerPass = basePointsPerPass + (row < extraPoints ? 1 : 0);
+    const rowBlend = passes === 1 ? 0 : row / (passes - 1);
+    for (let column = 0; column < pointsPerPass; column++) {
+      const columnBlend = column / (pointsPerPass - 1);
+      const xBlend = row % 2 === 0 ? columnBlend : 1 - columnBlend;
+      const progress = poses.length / (requestedCount - 1);
+      const pose = interpolatePose(start, end, progress);
+      pose[0] = lerp(start[0], end[0], xBlend);
+      pose[1] = lerp(start[1], end[1], rowBlend);
+      poses.push(pose);
+    }
+  }
+  return poses;
+}
+
+function generateRectanglePath(start, end, count) {
+  const corners = [
+    [start[0], start[1]],
+    [end[0], start[1]],
+    [end[0], end[1]],
+    [start[0], end[1]],
+    [start[0], start[1]]
+  ];
+  return Array.from({length: count}, (_, index) => {
+    const progress = index / (count - 1);
+    const perimeterPosition = progress * 4;
+    const segment = Math.min(3, Math.floor(perimeterPosition));
+    const segmentBlend = perimeterPosition - segment;
+    const pose = interpolatePose(start, end, progress);
+    pose[0] = lerp(corners[segment][0], corners[segment + 1][0], segmentBlend);
+    pose[1] = lerp(corners[segment][1], corners[segment + 1][1], segmentBlend);
+    return pose;
+  });
+}
+
+function generateHelixPath(start, end, count, radius) {
+  const centerX = (start[0] + end[0]) * 0.5;
+  const centerY = (start[1] + end[1]) * 0.5;
+  const turns = Math.max(2, Math.round(numericValue(els.pathPasses)));
+  return Array.from({length: count}, (_, index) => {
+    const progress = index / (count - 1);
+    const angle = progress * Math.PI * 2 * turns;
+    const pose = interpolatePose(start, end, progress);
+    pose[0] = centerX + radius * Math.cos(angle);
+    pose[1] = centerY + radius * Math.sin(angle);
+    return pose;
+  });
+}
+
+function interpolatePose(start, end, blend) {
+  return start.map((value, axis) => {
+    if (axis < 3) {
+      return lerp(value, end[axis], blend);
+    }
+    const delta = ((end[axis] - value + 540) % 360) - 180;
+    return value + delta * blend;
+  });
+}
+
+function orientPosesForTcp(poses) {
+  return poses.map((pose) => {
+    let toolX = normalizeVector([pose[0], pose[1], 0]);
+    if (vectorLength(toolX) < 1e-9) {
+      toolX = [1, 0, 0];
+    }
+    const toolZ = [0, 0, 1];
+    const toolY = normalizeVector(cross(toolZ, toolX));
+    const rotation = [
+      [toolX[0], toolY[0], toolZ[0]],
+      [toolX[1], toolY[1], toolZ[1]],
+      [toolX[2], toolY[2], toolZ[2]]
+    ];
+    return [...pose.slice(0, 3), ...abcFromRotation(rotation)];
+  });
+}
+
+function rotationFromAbc([aDeg, bDeg, cDeg]) {
+  const [a, b, c] = [aDeg, bDeg, cDeg].map((value) => value * Math.PI / 180);
+  const [ca, sa, cb, sb, cc, sc] = [
+    Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b), Math.cos(c), Math.sin(c)
+  ];
+  return [
+    [ca * cb, ca * sb * sc - sa * cc, ca * sb * cc + sa * sc],
+    [sa * cb, sa * sb * sc + ca * cc, sa * sb * cc - ca * sc],
+    [-sb, cb * sc, cb * cc]
+  ];
+}
+
+function abcFromRotation(rotation) {
+  const b = Math.asin(Math.max(-1, Math.min(1, -rotation[2][0])));
+  const a = Math.atan2(rotation[1][0], rotation[0][0]);
+  const c = Math.atan2(rotation[2][1], rotation[2][2]);
+  return [a, b, c].map((value) => value * 180 / Math.PI);
+}
+
+function cross(left, right) {
+  return [
+    left[1] * right[2] - left[2] * right[1],
+    left[2] * right[0] - left[0] * right[2],
+    left[0] * right[1] - left[1] * right[0]
+  ];
+}
+
+function dot(left, right) {
+  return left.reduce((total, value, index) => total + value * right[index], 0);
+}
+
+function vectorLength(vector) {
+  return Math.hypot(...vector);
+}
+
+function normalizeVector(vector) {
+  const length = vectorLength(vector);
+  return length < 1e-12 ? [0, 0, 0] : vector.map((value) => value / length);
+}
+
+function cartesianTravel(poses) {
+  let travel = 0;
+  for (let index = 1; index < poses.length; index++) {
+    const previous = poses[index - 1];
+    const current = poses[index];
+    travel += Math.hypot(current[0] - previous[0], current[1] - previous[1], current[2] - previous[2]);
+  }
+  return travel;
+}
+
+async function computeRobotProgram() {
+  if (!generateProgram()) {
+    return;
+  }
+  if (window.location.protocol === 'file:') {
+    setRobotStatus('Open this page through cnc_workstation/server.py to run IK.', 'error');
+    logMessage('Robot server is unavailable because the page was opened as a file.', 'error');
+    return;
+  }
+
+  stopPlayback(false);
+  setComputeLoading(true);
+
+  try {
+    if (state.workpieceAssetId) {
+      setRobotStatus('Generating a geometry-driven toolpath from the imported workpiece...', 'working');
+      await generateCadProgram();
+    }
+    setRobotStatus(`Solving ${state.mode} IK for ${state.program.length} programmed poses...`, 'working');
+    logMessage(`${state.mode === 'welding' ? 'Welding' : 'Machining'} IK solve started for ${state.program.length} poses.`);
+    const tcpPose = readValues(tcpPoseInputs);
+    if (!tcpPose) {
+      throw new Error('Flange-to-TCP pose must contain six valid XYZABC values.');
+    }
+    const response = await fetch('/solve-robot-ik', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        unitMode: state.unitMode,
+        mode: state.mode,
+        poses: state.program.map((frame) => frame.pose),
+        feedRate: activeTravelRate(),
+        stock: readStock(),
+        tcpPose,
+        useProgramOrientation: state.surfaceFollowing
+      })
+    });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) {
+      throw new Error(payload.error || 'Robot IK solve failed.');
+    }
+
+    state.robotFrames = payload.frames || [];
+    state.figureFrameCount = payload.figure && payload.figure.frames
+      ? payload.figure.frames.length
+      : state.robotFrames.length;
+    state.metrics = payload.metrics || null;
+    state.workpieceFrame = payload.workpiece_frame || null;
+    state.playIndex = 0;
+    state.dirty = false;
+    await renderRobotFigure(payload.figure);
+    updateMetrics(payload.metrics);
+    renderProgramTable();
+    updateFrameReadout(0);
+    configureTimeline();
+    applySceneVisibility();
+
+    if (payload.warnings && payload.warnings.length) {
+      payload.warnings.forEach((warning) => logMessage(warning, 'warning'));
+      setRobotStatus(`IK completed with ${payload.warnings.length} warning(s). Review Messages.`, 'warning');
+    } else {
+      setRobotStatus(
+        `Robot program ready: ${payload.frames.length} IK targets, ${state.figureFrameCount} playback frames.`,
+        'ready'
+      );
+      logMessage(`IK solved. Maximum TCP error ${formatNumber(payload.metrics.max_tcp_error_mm, 2)} mm.`);
+    }
+  } catch (error) {
+    setRobotStatus(`IK failed: ${error.message}`, 'error');
+    logMessage(`IK failed: ${error.message}`, 'error');
+  } finally {
+    setComputeLoading(false);
+  }
+}
+
+function activeTravelRate() {
+  if (state.mode === 'welding') {
+    return numericValue(els.weldTravelSpeed);
+  }
+  return Number(els.feedRate.dataset.rawValue || 0);
+}
+
+function readStock() {
+  const pose = readValues(workpiecePoseInputs);
+  const size = readValues(stockSizeInputs);
+  if (!pose || !size || size.some((value) => value <= 0)) {
+    throw new Error('Workpiece pose and stock size must contain valid values.');
+  }
+  return {
+    visible: els.showStock.checked,
+    pose,
+    size,
+    assetId: state.workpieceAssetId
+  };
+}
+
+async function uploadWorkpiece() {
+  const file = els.workpieceFile.files[0];
+  if (!file) {
+    setRobotStatus('Choose a STEP, STP, or STL workpiece file first.', 'warning');
+    return;
+  }
+  els.uploadWorkpiece.disabled = true;
+  els.workpieceStatus.textContent = `Importing ${file.name}...`;
+  try {
+    const response = await fetch(`/upload-workpiece?filename=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/octet-stream'},
+      body: file
+    });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) {
+      throw new Error(payload.error || 'Workpiece import failed.');
+    }
+    state.workpieceAssetId = payload.assetId;
+    state.workpieceFilename = payload.filename;
+    if (els.autoStockSize.checked) {
+      applyAutomaticStock(payload.stockSizeMm || payload.sizeMm);
+    }
+    if (state.mode === 'machining' && els.autoToolSelection.checked) {
+      applyToolRecommendation(payload.recommendedTool);
+    }
+    els.workpieceStatus.textContent =
+      `${payload.filename} | ${payload.triangles.toLocaleString()} triangles | ${payload.vertices.toLocaleString()} vertices`;
+    logMessage(`Imported ${payload.filename} (${payload.triangles.toLocaleString()} triangles).`);
+    markProgramDirty('Workpiece imported. Compute to place it in the robot cell.');
+    await computeRobotProgram();
+  } catch (error) {
+    els.workpieceStatus.textContent = 'Import failed';
+    setRobotStatus(`Workpiece import failed: ${error.message}`, 'error');
+    logMessage(`Workpiece import failed: ${error.message}`, 'error');
+  } finally {
+    els.uploadWorkpiece.disabled = false;
+  }
+}
+
+async function renderRobotFigure(figure) {
+  if (!figure) {
+    throw new Error('Robot server returned no 3D figure.');
+  }
+  if (!window.Plotly) {
+    throw new Error('Plotly could not load. Check the internet connection and refresh the page.');
+  }
+  Plotly.purge(els.realRobotViewer);
+  await Plotly.react(
+    els.realRobotViewer,
+    figure.data,
+    figure.layout,
+    figure.config || {scrollZoom: true, responsive: true, displaylogo: false}
+  );
+  if (figure.frames && figure.frames.length) {
+    await Plotly.addFrames(els.realRobotViewer, figure.frames);
+  }
+}
+
+function configureTimeline() {
+  els.timeline.min = '0';
+  els.timeline.max = String(Math.max(0, state.figureFrameCount - 1));
+  els.timeline.value = '0';
+  els.timeline.disabled = state.figureFrameCount === 0;
+  updateFrameCounter();
+}
+
+function togglePlayback() {
+  if (!hasSolvedRobot()) {
+    setRobotStatus('Press Compute Robot Program before starting playback.', 'warning');
+    return;
+  }
+  if (state.playing) {
+    pausePlayback();
+    return;
+  }
+  state.playing = true;
+  els.playPath.textContent = 'Pause';
+  schedulePlaybackFrame();
+}
+
+function schedulePlaybackFrame() {
+  if (!state.playing) {
+    return;
+  }
+  const speed = Math.max(0.1, Number(els.playbackSpeed.value));
+  const delay = Math.max(18, 48 / speed);
+  state.playTimer = window.setTimeout(async () => {
+    const nextIndex = state.playIndex + 1;
+    if (nextIndex >= state.figureFrameCount) {
+      pausePlayback();
+      setRobotStatus('Program playback complete.', 'ready');
+      return;
+    }
+    await goToFrame(nextIndex);
+    schedulePlaybackFrame();
+  }, delay);
+}
+
+function pausePlayback() {
+  state.playing = false;
+  if (state.playTimer) {
+    window.clearTimeout(state.playTimer);
+    state.playTimer = null;
+  }
+  els.playPath.textContent = 'Play';
+}
+
+function stopPlayback(resetFrame = true) {
+  pausePlayback();
+  if (resetFrame && hasSolvedRobot()) {
+    void goToFrame(0);
+  }
+}
+
+async function goToFrame(index) {
+  if (!hasSolvedRobot()) {
+    return;
+  }
+  const nextIndex = Math.max(0, Math.min(state.figureFrameCount - 1, Math.round(index)));
+  state.playIndex = nextIndex;
+  els.timeline.value = String(nextIndex);
+  updateFrameCounter();
+  updateFrameReadout(nextIndex);
+  await Plotly.animate(
+    els.realRobotViewer,
+    [String(nextIndex)],
+    {
+      frame: {duration: 0, redraw: true},
+      transition: {duration: 0},
+      mode: 'immediate'
+    }
+  );
+  applySceneVisibility();
+}
+
+function stepPlayback(delta) {
+  pausePlayback();
+  void goToFrame(state.playIndex + delta);
+}
+
+function updateFrameCounter() {
+  const shown = state.figureFrameCount ? state.playIndex + 1 : 0;
+  els.frameCounter.textContent = `${shown} / ${state.figureFrameCount}`;
+}
+
+function updateFrameReadout(animationIndex) {
+  if (!state.robotFrames.length) {
+    setJointValues([]);
+    return;
+  }
+  const solvedIndex = state.figureFrameCount <= 1
+    ? 0
+    : Math.round(animationIndex / (state.figureFrameCount - 1) * (state.robotFrames.length - 1));
+  const frame = state.robotFrames[Math.max(0, Math.min(state.robotFrames.length - 1, solvedIndex))];
+  setJointValues(frame.q_deg || []);
+  renderFrameOrigins(frame.frame_origins || []);
+  document.querySelectorAll('#programBody tr').forEach((row) => {
+    row.classList.toggle('current', Number(row.dataset.frameIndex) === solvedIndex);
+  });
+  const currentRow = document.querySelector(`#programBody tr[data-frame-index="${solvedIndex}"]`);
+  if (currentRow && byId('programTab').classList.contains('active')) {
+    const tableViewport = byId('programTab');
+    const rowTop = currentRow.offsetTop;
+    const rowBottom = rowTop + currentRow.offsetHeight;
+    if (rowTop < tableViewport.scrollTop) {
+      tableViewport.scrollTop = rowTop;
+    } else if (rowBottom > tableViewport.scrollTop + tableViewport.clientHeight) {
+      tableViewport.scrollTop = rowBottom - tableViewport.clientHeight;
+    }
+  }
+}
+
+function renderFrameOrigins(frameOrigins) {
+  const records = [...frameOrigins];
+  if (state.workpieceFrame) {
+    records.splice(1, 0, {name: 'Workpiece', xyzabc: state.workpieceFrame});
+  }
+  const fragment = document.createDocumentFragment();
+  records.forEach((record) => {
+    const row = document.createElement('tr');
+    const values = [record.name, ...(record.xyzabc || [])];
+    values.forEach((value, index) => {
+      const cell = document.createElement('td');
+      cell.textContent = index === 0 ? value : formatNumber(Number(value), 3);
+      row.appendChild(cell);
+    });
+    fragment.appendChild(row);
+  });
+  byId('frameOriginsBody').replaceChildren(fragment);
+}
+
+function setJointValues(values) {
+  for (let index = 0; index < 6; index++) {
+    byId(`joint${index + 1}`).textContent = Number.isFinite(values[index])
+      ? formatNumber(values[index], 2)
+      : '--';
+  }
+}
+
+function renderProgramTable() {
+  const fragment = document.createDocumentFragment();
+  state.robotFrames.forEach((frame, solvedIndex) => {
+    const row = document.createElement('tr');
+    row.dataset.frameIndex = String(solvedIndex);
+    const values = [
+      frame.program_index,
+      ...(frame.pose || []),
+      ...(frame.q_deg || [])
+    ];
+    values.forEach((value, index) => {
+      const cell = document.createElement('td');
+      cell.textContent = index === 0 ? String(value) : formatNumber(value, 2);
+      row.appendChild(cell);
+    });
+    fragment.appendChild(row);
+  });
+  els.programBody.replaceChildren(fragment);
+}
+
+function updateMetrics(metrics) {
+  if (!metrics) {
+    return;
+  }
+  byId('metricProgram').textContent = String(metrics.program_poses);
+  byId('metricIk').textContent = String(metrics.ik_poses);
+  byId('metricTravel').textContent = `${formatNumber(metrics.travel, 1)} ${metrics.travel_unit}`;
+  byId('metricCycle').textContent = formatDuration(metrics.cycle_time_s);
+  byId('metricJointStep').textContent = `${formatNumber(metrics.max_joint_step_deg, 1)} deg`;
+  byId('metricTcpError').textContent = `${formatNumber(metrics.max_tcp_error_mm, 2)} mm`;
+}
+
+function resetMetrics() {
+  ['metricProgram', 'metricIk', 'metricTravel', 'metricCycle', 'metricJointStep', 'metricTcpError']
+    .forEach((id) => {
+      byId(id).textContent = '--';
+    });
+}
+
+function setCamera(view) {
+  if (!window.Plotly || !els.realRobotViewer.data) {
+    return;
+  }
+  const cameras = {
+    iso: {eye: {x: 1.65, y: -1.55, z: 1.05}, up: {x: 0, y: 0, z: 1}},
+    front: {eye: {x: 0, y: -2.2, z: 0.35}, up: {x: 0, y: 0, z: 1}},
+    top: {eye: {x: 0.01, y: -0.01, z: 2.5}, up: {x: 0, y: 1, z: 0}}
+  };
+  if (view === 'fit') {
+    void Plotly.relayout(els.realRobotViewer, {
+      'scene.xaxis.autorange': true,
+      'scene.yaxis.autorange': true,
+      'scene.zaxis.autorange': true
+    });
+    return;
+  }
+  void Plotly.relayout(els.realRobotViewer, {'scene.camera': cameras[view]});
+}
+
+function applySceneVisibility() {
+  if (!window.Plotly || !els.realRobotViewer.data) {
+    return;
+  }
+  const frameIndices = [];
+  const pathIndices = [];
+  const stockIndices = [];
+  els.realRobotViewer.data.forEach((trace, index) => {
+    const name = String(trace.name || '');
+    if (/(^| )([XYZ])$/.test(name)) {
+      frameIndices.push(index);
+    }
+    if (name === 'Surface path' || name.includes('Path point') || name.includes('Target')) {
+      pathIndices.push(index);
+    }
+    if (name.startsWith('Stock') || name.startsWith('Workpiece')) {
+      stockIndices.push(index);
+    }
+  });
+  restyleVisibility(frameIndices, els.showFrames.checked);
+  restyleVisibility(pathIndices, els.showToolpath.checked);
+  restyleVisibility(stockIndices, els.showStock.checked);
+}
+
+function restyleVisibility(indices, visible) {
+  if (indices.length) {
+    void Plotly.restyle(els.realRobotViewer, {visible}, indices);
+  }
+}
+
+function markProgramDirty(message = 'Program changed. Press Compute to update IK and simulation.') {
+  generateProgram();
+  state.dirty = true;
+  pausePlayback();
+  setRobotStatus(message, 'warning');
+}
+
+function resetSimulation() {
+  const preset = defaults[state.unitMode];
+  els.pathType.value = state.mode === 'welding' ? 'seam_line' : 'carving_3d';
+  els.pathPoints.value = 90;
+  els.pathPasses.value = 8;
+  els.pathWidth.value = preset.pathWidth;
+  setInputValues(startPoseInputs, preset.startPose);
+  setInputValues(endPoseInputs, preset.endPose);
+  setInputValues(workpiecePoseInputs, preset.workpiecePose);
+  setInputValues(tcpPoseInputs, state.mode === 'welding' ? preset.weldingTcp : preset.machiningTcp);
+  setInputValues(stockSizeInputs, preset.stockSize);
+  state.robotFrames = [];
+  state.figureFrameCount = 0;
+  state.playIndex = 0;
+  state.workpieceFrame = null;
+  state.dirty = true;
+  stopPlayback(false);
+  configureTimeline();
+  resetMetrics();
+  setJointValues([]);
+  els.programBody.replaceChildren();
+  byId('frameOriginsBody').replaceChildren();
+  generateProgram();
+  setRobotStatus(`Default ${state.mode} program loaded. Press Compute Robot Program.`, 'warning');
+  logMessage(`Simulation inputs reset to the default ${state.mode} operation.`);
+}
+
+function setRobotStatus(message, type) {
+  els.robotStatus.className = 'robot-status';
+  els.robotStatusDot.className = 'status-dot';
+  if (type === 'warning') {
+    els.robotStatus.classList.add('warning');
+    els.robotStatusDot.classList.add('warning');
+  } else if (type === 'error') {
+    els.robotStatus.classList.add('error');
+    els.robotStatusDot.classList.add('error');
+  } else if (type === 'ready') {
+    els.robotStatusDot.classList.add('ready');
+  }
+  byId('robotStatusText').textContent = message;
+}
+
+function setComputeLoading(loading) {
+  els.computeRobot.disabled = loading;
+  els.computeRobot.classList.toggle('is-loading', loading);
+  byId('computeText').textContent = loading
+    ? 'Computing...'
+    : `Compute ${state.mode === 'welding' ? 'Welding' : 'Machining'} Program`;
+}
+
+function logMessage(message, type = 'info') {
+  state.messages.unshift({
+    message,
+    type,
+    time: new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'})
+  });
+  state.messages = state.messages.slice(0, 80);
+  renderMessages();
+}
+
+function renderMessages() {
+  const fragment = document.createDocumentFragment();
+  state.messages.forEach((entry) => {
+    const item = document.createElement('li');
+    item.className = entry.type;
+    const time = document.createElement('span');
+    time.className = 'message-time';
+    time.textContent = entry.time;
+    item.append(time, document.createTextNode(entry.message));
+    fragment.appendChild(item);
+  });
+  els.messageList.replaceChildren(fragment);
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll('[data-tab]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.tab === tabName);
+  });
+  document.querySelectorAll('.tab-panel').forEach((panel) => {
+    panel.classList.toggle('active', panel.id === `${tabName}Tab`);
+  });
+}
+
+function exportCsv() {
+  if (!state.robotFrames.length) {
+    setRobotStatus('Compute the robot program before exporting CSV.', 'warning');
+    return;
+  }
+  const header = ['ProgramPoint', ...poseAxes, 'J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
+  const rows = state.robotFrames.map((frame) => [
+    frame.program_index,
+    ...frame.pose,
+    ...frame.q_deg
+  ]);
+  const csv = [header, ...rows].map((row) => row.map(csvValue).join(',')).join('\r\n');
+  downloadFile(`KR10_${state.mode}_program.csv`, csv, 'text/csv');
+  logMessage('Robot program exported as CSV.');
+}
+
+function exportJson() {
+  if (!state.program.length) {
+    generateProgram();
+  }
+  const payload = {
+    name: `KR10 ${state.mode} program`,
+    units: state.unitMode,
+    mode: state.mode,
+    operation: els.pathType.value,
+    process: state.mode === 'machining'
+      ? {
+          spindle_rpm: Number(String(els.rpm.textContent).replaceAll(',', '')),
+          feed_rate: Number(els.feedRate.dataset.rawValue || 0)
+        }
+      : {
+          process: els.weldingProcess.value,
+          voltage: numericValue(els.weldVoltage),
+          current: numericValue(els.weldCurrent),
+          travel_speed: numericValue(els.weldTravelSpeed),
+          wire_feed_speed: numericValue(els.wireFeedSpeed)
+        },
+    workpiece: readStock(),
+    tcp_from_flange: readValues(tcpPoseInputs),
+    program: state.program,
+    solved_robot_frames: state.robotFrames,
+    metrics: state.metrics
+  };
+  downloadFile(`KR10_${state.mode}_project.json`, JSON.stringify(payload, null, 2), 'application/json');
+  logMessage(`${state.mode === 'welding' ? 'Welding' : 'Machining'} project exported as JSON.`);
+}
+
+function downloadFile(filename, content, type) {
+  const url = URL.createObjectURL(new Blob([content], {type}));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+function csvValue(value) {
+  return Number.isFinite(Number(value)) ? Number(value).toFixed(5) : `"${String(value).replaceAll('"', '""')}"`;
+}
+
+async function checkServer() {
+  if (window.location.protocol === 'file:') {
+    els.serverStatus.classList.remove('online');
+    els.serverStatusText.textContent = 'Server offline';
+    return;
+  }
+  try {
+    const response = await fetch('/health', {cache: 'no-store'});
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) {
+      throw new Error('Health check failed');
+    }
+    els.serverStatus.classList.add('online');
+    els.serverStatusText.textContent = 'Robot server online';
+    logMessage(`${payload.robot} workcell server loaded.`);
+  } catch (_error) {
+    els.serverStatus.classList.remove('online');
+    els.serverStatusText.textContent = 'Server offline';
+    setRobotStatus('Robot server is offline. Start cnc_workstation/server.py.', 'error');
+  }
+}
+
+function hasSolvedRobot() {
+  return Boolean(window.Plotly && els.realRobotViewer.data && state.figureFrameCount > 0);
+}
+
+function setInputValues(inputs, values) {
+  inputs.forEach((input, index) => {
+    input.value = values[index];
+  });
+}
+
+function readValues(inputs) {
+  const values = inputs.map(numericValue);
+  return values.every(Number.isFinite) ? values : null;
+}
+
+function numericValue(input) {
+  return Number(input.value);
+}
+
+function clampInteger(value, minimum, maximum) {
+  return Math.min(maximum, Math.max(minimum, Math.round(Number.isFinite(value) ? value : minimum)));
+}
+
+function lerp(start, end, blend) {
+  return start * (1 - blend) + end * blend;
+}
+
+function formatNumber(value, decimals) {
+  return Number(value).toLocaleString(undefined, {
+    maximumFractionDigits: decimals,
+    minimumFractionDigits: decimals
+  });
+}
+
+function formatDuration(seconds) {
+  if (!Number.isFinite(seconds)) {
+    return '--';
+  }
+  if (seconds < 60) {
+    return `${formatNumber(seconds, 1)} s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const remaining = Math.round(seconds % 60);
+  return `${minutes}m ${remaining}s`;
+}
+
+document.querySelectorAll('[data-unit-mode]').forEach((button) => {
+  button.addEventListener('click', () => setUnitMode(button.dataset.unitMode));
+});
+
+document.querySelectorAll('[data-tab]').forEach((button) => {
+  button.addEventListener('click', () => switchTab(button.dataset.tab));
+});
+
+document.querySelectorAll('[data-camera]').forEach((button) => {
+  button.addEventListener('click', () => setCamera(button.dataset.camera));
+});
+
+els.operationMode.addEventListener('change', () => setOperationMode(els.operationMode.value));
+els.material.addEventListener('change', applyMaterialPreset);
+byId('calculate').addEventListener('click', calculate);
+byId('resetCalculator').addEventListener('click', resetCalculator);
+byId('calculateWelding').addEventListener('click', calculateWelding);
+byId('resetWelding').addEventListener('click', resetWeldingInputs);
+els.uploadWorkpiece.addEventListener('click', uploadWorkpiece);
+els.workpieceFile.addEventListener('change', () => {
+  if (els.workpieceFile.files.length) {
+    void uploadWorkpiece();
+  }
+});
+els.computeRobot.addEventListener('click', computeRobotProgram);
+byId('resetSimulation').addEventListener('click', resetSimulation);
+els.playPath.addEventListener('click', togglePlayback);
+byId('firstFrame').addEventListener('click', () => {
+  pausePlayback();
+  void goToFrame(0);
+});
+byId('previousFrame').addEventListener('click', () => stepPlayback(-1));
+byId('nextFrame').addEventListener('click', () => stepPlayback(1));
+byId('lastFrame').addEventListener('click', () => {
+  pausePlayback();
+  void goToFrame(state.figureFrameCount - 1);
+});
+byId('stopPath').addEventListener('click', () => stopPlayback(true));
+els.timeline.addEventListener('input', () => {
+  pausePlayback();
+  void goToFrame(Number(els.timeline.value));
+});
+byId('exportCsv').addEventListener('click', exportCsv);
+byId('exportJson').addEventListener('click', exportJson);
+byId('clearMessages').addEventListener('click', () => {
+  state.messages = [];
+  renderMessages();
+});
+
+[els.showFrames, els.showToolpath, els.showStock].forEach((checkbox) => {
+  checkbox.addEventListener('change', () => {
+    if (checkbox === els.showStock) {
+      markProgramDirty('Stock visibility changed. Compute to rebuild the complete scene.');
+    }
+    applySceneVisibility();
+  });
+});
+
+[els.toolDiameter, els.flutes, els.cuttingSpeed, els.chipLoad, els.axialDepth, els.radialDepth]
+  .forEach((input) => input.addEventListener('input', calculate));
+
+[
+  els.weldingProcess,
+  els.weldingMaterial,
+  els.wireDiameter,
+  els.wireFeedSpeed,
+  els.weldTravelSpeed,
+  els.weldVoltage,
+  els.weldCurrent
+].forEach((input) => {
+  input.addEventListener('input', calculateWelding);
+  input.addEventListener('change', calculateWelding);
+});
+
+simulationInputs.forEach((input) => {
+  input.addEventListener('input', () => markProgramDirty());
+  input.addEventListener('change', () => markProgramDirty());
+});
+
+window.addEventListener('resize', () => {
+  if (window.Plotly && els.realRobotViewer.data) {
+    Plotly.Plots.resize(els.realRobotViewer);
+  }
+});
+
+setOperationMode('machining', false);
+setUnitMode('metric');
+configureTimeline();
+resetMetrics();
+setJointValues([]);
+logMessage('Workstation loaded. Edit the operation and press Compute Robot Program.');
+void checkServer();
