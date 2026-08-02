@@ -607,10 +607,76 @@ button:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 6px 9px;
   border-bottom: 1px solid var(--line);
   background: #fff;
+}
+
+.viewport-tools {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.placement-toolbar {
+  padding-left: 13px;
+  border-left: 1px solid var(--line);
+}
+
+.toolbar-select {
+  width: auto;
+  min-width: 112px;
+  min-height: 30px;
+  padding: 4px 25px 4px 7px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.toolbar-select.narrow {
+  min-width: 86px;
+}
+
+.segmented-control {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(48px, 1fr));
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+}
+
+.segmented-control button {
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-right: 1px solid var(--line-strong);
+  background: #fff;
+  color: #47575e;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.segmented-control button:last-child {
+  border-right: 0;
+}
+
+.segmented-control button.active {
+  background: #dff2ef;
+  color: var(--accent-dark);
+}
+
+.transform-readout {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .toolbar-label {
@@ -642,18 +708,33 @@ button:focus-visible {
 }
 
 .robot-viewer {
+  position: relative;
+  overflow: hidden;
   width: 100%;
   min-height: 520px;
   background: #f7f9fa;
 }
 
+.cad-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: 0;
+  touch-action: none;
+}
+
 .viewer-placeholder {
+  position: absolute;
+  inset: 0;
   height: 100%;
   min-height: 520px;
   display: grid;
   place-items: center;
   color: var(--muted);
   font-size: 12px;
+  pointer-events: none;
 }
 
 .playback-bar {
@@ -942,6 +1023,11 @@ button:focus-visible {
     min-height: 440px;
   }
 
+  .placement-toolbar {
+    padding-left: 0;
+    border-left: 0;
+  }
+
   .joint-readout {
     grid-template-columns: repeat(3, 1fr);
   }
@@ -981,6 +1067,27 @@ button:focus-visible {
   .playback-bar {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .viewport-tools,
+  .toolbar,
+  .placement-toolbar {
+    align-items: stretch;
+  }
+
+  .placement-toolbar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .placement-toolbar .toolbar-label {
+    grid-column: 1 / -1;
+  }
+
+  .toolbar-select,
+  .toolbar-select.narrow {
+    width: 100%;
+    min-width: 0;
   }
 
   .playback-bar {

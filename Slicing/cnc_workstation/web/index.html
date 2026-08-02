@@ -227,6 +227,20 @@
                 <span class="unit-label">L/min</span>
               </span>
             </label>
+            <label>
+              Torch Clearance
+              <span class="input-with-unit">
+                <input id="weldingClearance" type="number" min="0" max="25" step="0.5">
+                <span class="unit-label" data-unit-for="length">mm</span>
+              </span>
+            </label>
+            <label>
+              TCP Standoff
+              <span class="input-with-unit">
+                <input id="weldingStandoff" type="number" min="0" max="15" step="0.5">
+                <span class="unit-label" data-unit-for="length">mm</span>
+              </span>
+            </label>
           </div>
 
           <div class="button-row">
@@ -431,14 +445,37 @@
 
           <div class="viewport-column">
             <div class="viewport-toolbar">
-              <div class="toolbar">
-                <span class="toolbar-label">Camera</span>
-                <button type="button" class="button compact" data-camera="iso">ISO</button>
-                <button type="button" class="button compact" data-camera="front">Front</button>
-                <button type="button" class="button compact" data-camera="top">Top</button>
-                <button type="button" class="button compact" data-camera="fit">Fit</button>
+              <div class="viewport-tools">
+                <div class="toolbar">
+                  <span class="toolbar-label">Camera</span>
+                  <button type="button" class="button compact" data-camera="iso">ISO</button>
+                  <button type="button" class="button compact" data-camera="front">Front</button>
+                  <button type="button" class="button compact" data-camera="top">Top</button>
+                  <button type="button" class="button compact" data-camera="fit">Fit</button>
+                </div>
+                <div class="toolbar placement-toolbar">
+                  <span class="toolbar-label">Placement</span>
+                  <select id="editTarget" class="toolbar-select" aria-label="Object to position">
+                    <option value="workpiece">Workpiece</option>
+                    <option value="tcp">TCP / Tool</option>
+                  </select>
+                  <div class="segmented-control" aria-label="Transform mode">
+                    <button type="button" class="active" data-transform-mode="translate">Move</button>
+                    <button type="button" data-transform-mode="rotate">Rotate</button>
+                  </div>
+                  <select id="transformSpace" class="toolbar-select narrow" aria-label="Transform coordinates">
+                    <option value="world">World</option>
+                    <option value="local">Local</option>
+                  </select>
+                  <select id="transformSnap" class="toolbar-select narrow" aria-label="Transform snapping">
+                    <option value="off">Snap off</option>
+                    <option value="fine">Fine snap</option>
+                    <option value="normal">5 mm / 5 deg</option>
+                    <option value="coarse">10 mm / 15 deg</option>
+                  </select>
+                </div>
               </div>
-              <span class="panel-head-note">Mouse wheel: zoom | Drag: orbit | Right drag: pan</span>
+              <span class="transform-readout" id="transformReadout">Workpiece XYZABC</span>
             </div>
 
             <div class="robot-status" id="robotStatus">
@@ -446,9 +483,7 @@
               <span id="robotStatusText">Edit the path and press Compute Robot Program.</span>
             </div>
 
-            <div id="realRobotViewer" class="robot-viewer">
-              <div class="viewer-placeholder">The real KUKA robot cell will appear here after IK is computed.</div>
-            </div>
+            <div id="realRobotViewer" class="robot-viewer"></div>
 
             <div class="playback-bar">
               <div class="playback-buttons">
@@ -504,6 +539,10 @@
             <div class="metric">
               <div class="metric-name">Max TCP Error</div>
               <div class="metric-value" id="metricTcpError">--</div>
+            </div>
+            <div class="metric" data-welding-only hidden>
+              <div class="metric-name">Min Torch Clearance</div>
+              <div class="metric-value" id="metricToolClearance">--</div>
             </div>
           </div>
 
@@ -582,7 +621,15 @@
     </div>
   </div>
 
-  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.min.js",
+        "three/addons/": "./vendor/addons/"
+      }
+    }
+  </script>
+  <script type="module" src="cad_viewer.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

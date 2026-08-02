@@ -1,4 +1,4 @@
-  from __future__ import annotations
+from __future__ import annotations
 
 import json
 import mimetypes
@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 from dataclasses import dataclass
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -41,6 +42,29 @@ ROBOT_LINKS = (
     "welding_tcp",
 )
 DEFAULT_FEED_MM_MIN = 1000.0
+DEFAULT_WELDING_CLEARANCE_MM = 3.0
+DEFAULT_WELDING_STANDOFF_MM = 2.0
+MAX_WELDING_CLEARANCE_MM = 25.0
+MAX_WELDING_STANDOFF_MM = 15.0
+WELDING_CONTACT_TIP_RADIUS_MM = 2.0
+WELDING_ENVELOPE_SLICES = 40
+WELDING_SWEEP_LINEAR_STEP_MM = 5.0
+WELDING_SWEEP_ANGULAR_STEP_DEG = 5.0
+WELDING_TIP_PENETRATION_TOLERANCE_MM = 0.05
+WELDING_YAW_CANDIDATES_DEG = (
+    0.0,
+    30.0,
+    -30.0,
+    60.0,
+    -60.0,
+    90.0,
+    -90.0,
+    120.0,
+    -120.0,
+    150.0,
+    -150.0,
+    180.0,
+)
 AUTO_OPEN_BROWSER = os.environ.get("CNC_AUTO_OPEN_BROWSER", "1") not in {"0", "false", "False"}
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 SUPPORTED_WORKPIECE_EXTENSIONS = {".step", ".stp", ".stl"}
@@ -86,6 +110,81 @@ class WorkpieceMesh:
     vertices_mm: np.ndarray
     faces: np.ndarray
     size_mm: np.ndarray
+
+
+@dataclass(frozen=True)
+class WeldingTorchEnvelope:
+    centers_tcp_mm: np.ndarray
+    radii_mm: np.ndarray
+
+
+class WeldingCollisionError(ValueError):
+    pass
+
+
+@lru_cache(maxsize=1)
+def welding_torch_envelope() -> WeldingTorchEnvelope:
+    import trimesh
+
+    model = robot_sim.RobotModel(
+        robot_sim.ROBOT_URDF,
+        robot_sim.ROBOT_HOME_Q_DEG,
+        robot_sim.ROBOT_TARGET_Q_DEG,
+    )
+    visual_path = next(
+        (
+            mesh_path
+            for link_name, mesh_path, _color in model.visual_links()
+            if link_name == robot_sim.TOOL_LINK
+        ),
+        None,
+    )
+    if visual_path is None:
+        raise ValueError("The welding torch visual mesh is unavailable for collision checking.")
+
+    torch_mesh = trimesh.load(visual_path, force="mesh", process=False)
+    tool_vertices_mm = np.asarray(torch_mesh.vertices, dtype=float) * robot_sim.MM_PER_METER
+    tool_frame = model.fk_mm(model.home_q, robot_sim.TOOL_LINK)
+    tcp_frame = model.tcp_frame_mm(model.home_q)
+    tcp_from_tool = np.linalg.inv(tool_frame) @ tcp_frame
+    tool_from_tcp = np.linalg.inv(tcp_from_tool)
+    tcp_vertices_mm = (
+        tool_vertices_mm @ tool_from_tcp[:3, :3].T + tool_from_tcp[:3, 3]
+    )
+
+    body_mask = np.linalg.norm(tcp_vertices_mm, axis=1) >= WELDING_CONTACT_TIP_RADIUS_MM
+    tool_vertices_mm = tool_vertices_mm[body_mask]
+    tcp_vertices_mm = tcp_vertices_mm[body_mask]
+    if not len(tcp_vertices_mm):
+        raise ValueError("The welding torch mesh contains no collision geometry.")
+
+    slice_values = tool_vertices_mm[:, 2]
+    slice_edges = np.linspace(
+        float(np.min(slice_values)),
+        float(np.max(slice_values)),
+        WELDING_ENVELOPE_SLICES + 1,
+    )
+    centers: list[np.ndarray] = []
+    radii: list[float] = []
+    for index in range(WELDING_ENVELOPE_SLICES):
+        upper_comparison = (
+            slice_values <= slice_edges[index + 1]
+            if index == WELDING_ENVELOPE_SLICES - 1
+            else slice_values < slice_edges[index + 1]
+        )
+        points = tcp_vertices_mm[
+            (slice_values >= slice_edges[index]) & upper_comparison
+        ]
+        if not len(points):
+            continue
+        center = (np.min(points, axis=0) + np.max(points, axis=0)) * 0.5
+        centers.append(center)
+        radii.append(float(np.max(np.linalg.norm(points - center, axis=1))))
+
+    return WeldingTorchEnvelope(
+        centers_tcp_mm=np.asarray(centers, dtype=float),
+        radii_mm=np.asarray(radii, dtype=float),
+    )
 
 
 class WorkpieceStore:
@@ -209,6 +308,13 @@ class CadToolpathPlanner:
         self.minimum = self.mesh.bounds[0]
         self.maximum = self.mesh.bounds[1]
         self.extents = self.maximum - self.minimum
+        if self.mesh.is_watertight:
+            self.mesh.fix_normals()
+        self.signed_collision_distance = bool(
+            self.mesh.is_watertight and self.mesh.is_winding_consistent
+        )
+        self._collision_surface: pv.PolyData | None = None
+        self._implicit_distance = None
 
     def generate(
         self,
@@ -217,26 +323,38 @@ class CadToolpathPlanner:
         point_count: int,
         passes: int,
         tool_diameter_mm: float,
-    ) -> tuple[list[list[float]], list[str]]:
+        welding_clearance_mm: float = DEFAULT_WELDING_CLEARANCE_MM,
+        welding_standoff_mm: float = DEFAULT_WELDING_STANDOFF_MM,
+    ) -> tuple[list[list[float]], list[str], dict | None]:
         point_count = int(np.clip(point_count, 8, 1000))
+        if mode == "welding":
+            point_count = max(32, point_count)
         passes = int(np.clip(passes, 1, 30))
         warnings: list[str] = []
         if mode == "welding":
-            if operation == "seam_curve":
-                samples = self.curved_seam(point_count)
-            elif operation == "seam_contour":
-                samples = self.section_samples(point_count, 0.5)
-            else:
-                samples = self.linear_seam(point_count)
+            frames, collision_report, welding_warnings = self.welding_path(
+                operation,
+                point_count,
+                welding_clearance_mm,
+                welding_standoff_mm,
+            )
+            warnings.extend(welding_warnings)
+            poses = [frame_xyzabc(frame) for frame in frames]
         elif operation == "drilling":
             samples = self.drilling_cycle(passes, max(2.0, tool_diameter_mm))
         elif operation == "contour":
-            samples = self.section_samples(point_count, 0.12)
+            samples = [
+                (point, np.array([0.0, 0.0, 1.0], dtype=float))
+                for point, _normal in self.section_samples(point_count, 0.12)
+            ]
         elif operation == "clearing":
             samples = self.clearing_path(point_count, passes, tool_diameter_mm)
             warnings.append("Clearing is a geometric roughing preview; verify collisions before robot execution.")
         else:
-            samples = self.surface_raster(point_count, passes)
+            samples = [
+                (point, np.array([0.0, 0.0, 1.0], dtype=float))
+                for point, _normal in self.surface_raster(point_count, passes)
+            ]
             if operation == "carving_3d":
                 samples = [
                     (point + normal * max(0.2, tool_diameter_mm * 0.04), normal)
@@ -245,24 +363,316 @@ class CadToolpathPlanner:
                 warnings.append(
                     "3D carving uses a top-projected height map; undercuts require an additional indexed setup."
                 )
-        poses = [self.pose_from_surface(point, normal) for point, normal in samples]
+        if mode != "welding":
+            poses = [self.pose_from_surface(point, normal) for point, normal in samples]
+            collision_report = None
         if len(poses) < 2:
             raise ValueError("The selected strategy could not generate a path on this workpiece.")
-        return poses, warnings
+        return poses, warnings, collision_report
 
-    def linear_seam(self, count: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    def welding_path(
+        self,
+        operation: str,
+        count: int,
+        clearance_mm: float,
+        standoff_mm: float,
+    ) -> tuple[list[np.ndarray], dict, list[str]]:
+        clearance_mm = float(clearance_mm)
+        standoff_mm = float(standoff_mm)
+        if not np.isfinite(clearance_mm) or not 0.0 <= clearance_mm <= MAX_WELDING_CLEARANCE_MM:
+            raise ValueError(
+                f"Torch clearance must be between 0 and {MAX_WELDING_CLEARANCE_MM:g} mm."
+            )
+        if not np.isfinite(standoff_mm) or not 0.0 <= standoff_mm <= MAX_WELDING_STANDOFF_MM:
+            raise ValueError(
+                f"Welding TCP standoff must be between 0 and {MAX_WELDING_STANDOFF_MM:g} mm."
+            )
+
+        if operation == "seam_contour":
+            samples = self.section_samples(count, 0.5)
+            frames, report = self.collision_safe_welding_frames(
+                samples,
+                clearance_mm,
+                standoff_mm,
+            )
+            report["strategy"] = "surface_contour"
+            return frames, report, []
+
+        offset_candidates = (0.5, 0.38, 0.62, 0.26, 0.74, 0.14, 0.86, 0.08, 0.92)
+        curve_scales = (1.0, 0.65, 0.35) if operation == "seam_curve" else (1.0,)
+        collision_errors: list[str] = []
+        for offset_fraction in offset_candidates:
+            for curve_scale in curve_scales:
+                samples = (
+                    self.curved_seam(count, offset_fraction, curve_scale)
+                    if operation == "seam_curve"
+                    else self.linear_seam(count, offset_fraction)
+                )
+                if len(samples) < 2:
+                    continue
+                try:
+                    frames, report = self.collision_safe_welding_frames(
+                        samples,
+                        clearance_mm,
+                        standoff_mm,
+                    )
+                except WeldingCollisionError as exc:
+                    collision_errors.append(str(exc))
+                    continue
+                report["strategy"] = operation
+                report["seam_offset_fraction"] = float(offset_fraction)
+                report["curve_scale"] = float(curve_scale)
+                warnings = []
+                if abs(offset_fraction - 0.5) > 1e-9:
+                    offset_mm = (offset_fraction - 0.5) * float(self.extents[1])
+                    warnings.append(
+                        f"The projected seam was shifted {abs(offset_mm):.1f} mm "
+                        f"toward local {'+Y' if offset_mm > 0.0 else '-Y'} to clear the torch."
+                    )
+                if operation == "seam_curve" and curve_scale < 1.0:
+                    warnings.append(
+                        "The projected seam curvature was reduced to maintain torch clearance."
+                    )
+                return frames, report, warnings
+
+        detail = collision_errors[-1] if collision_errors else "No continuous projected seam was found."
+        raise WeldingCollisionError(
+            "No collision-free welding seam could be generated on this workpiece. " + detail
+        )
+
+    def linear_seam(
+        self,
+        count: int,
+        offset_fraction: float = 0.5,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
         margin = self.extents[:2] * 0.08
         x = np.linspace(self.minimum[0] + margin[0], self.maximum[0] - margin[0], count)
-        y = np.full(count, (self.minimum[1] + self.maximum[1]) * 0.5)
-        return self.project_top(np.column_stack((x, y)))
+        y = np.full(count, self.minimum[1] + self.extents[1] * offset_fraction)
+        return self.longest_projected_run(np.column_stack((x, y)))
 
-    def curved_seam(self, count: int) -> list[tuple[np.ndarray, np.ndarray]]:
+    def curved_seam(
+        self,
+        count: int,
+        offset_fraction: float = 0.5,
+        curve_scale: float = 1.0,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
         margin = self.extents[:2] * 0.08
         progress = np.linspace(0.0, 1.0, count)
         x = self.minimum[0] + margin[0] + progress * max(1e-6, self.extents[0] - margin[0] * 2.0)
-        center_y = (self.minimum[1] + self.maximum[1]) * 0.5
-        y = center_y + np.sin(progress * np.pi * 2.0) * self.extents[1] * 0.22
-        return self.project_top(np.column_stack((x, y)))
+        center_y = self.minimum[1] + self.extents[1] * offset_fraction
+        y = center_y + np.sin(progress * np.pi * 2.0) * self.extents[1] * 0.22 * curve_scale
+        return self.longest_projected_run(np.column_stack((x, y)))
+
+    def collision_safe_welding_frames(
+        self,
+        samples: list[tuple[np.ndarray, np.ndarray]],
+        clearance_mm: float,
+        standoff_mm: float,
+    ) -> tuple[list[np.ndarray], dict]:
+        if len(samples) < 2:
+            raise WeldingCollisionError("The projected seam contains fewer than two surface points.")
+
+        selected_frames: list[np.ndarray] = []
+        previous_x: np.ndarray | None = None
+        adjusted_poses = 0
+        yaw_angles = np.radians(np.asarray(WELDING_YAW_CANDIDATES_DEG, dtype=float))
+        for index, (surface_point, surface_normal) in enumerate(samples):
+            normal = self.normalize(surface_normal)
+            base_frame = self.surface_frame(surface_point + normal * standoff_mm, normal)
+            candidates = [self.rotate_frame_about_local_z(base_frame, yaw) for yaw in yaw_angles]
+            body_clearances, tcp_clearances = self.welding_frame_clearances(candidates)
+            if tcp_clearances[0] < -WELDING_TIP_PENETRATION_TOLERANCE_MM:
+                raise WeldingCollisionError(
+                    f"Seam point {index + 1}/{len(samples)} places the wire tip "
+                    f"{abs(tcp_clearances[0]):.1f} mm inside the workpiece."
+                )
+
+            safe_indices = np.flatnonzero(body_clearances >= clearance_mm - 1e-6)
+            if not len(safe_indices):
+                best_clearance = float(np.max(body_clearances))
+                raise WeldingCollisionError(
+                    f"At seam point {index + 1}/{len(samples)}, the best torch clearance is "
+                    f"{best_clearance:.1f} mm; {clearance_mm:.1f} mm is required."
+                )
+
+            if previous_x is None:
+                selected_index = int(safe_indices[0])
+            else:
+                projected_previous = previous_x - normal * float(np.dot(previous_x, normal))
+                if float(np.linalg.norm(projected_previous)) < 1e-9:
+                    projected_previous = base_frame[:3, 0]
+                projected_previous = self.normalize(projected_previous)
+                continuity = np.asarray(
+                    [float(np.dot(candidates[candidate][:3, 0], projected_previous)) for candidate in safe_indices]
+                )
+                clearance_bonus = np.minimum(body_clearances[safe_indices] - clearance_mm, 20.0) * 1e-3
+                selected_index = int(safe_indices[int(np.argmax(continuity + clearance_bonus))])
+
+            selected = candidates[selected_index]
+            selected_frames.append(selected)
+            previous_x = selected[:3, 0]
+            if abs(float(WELDING_YAW_CANDIDATES_DEG[selected_index])) > 1e-9:
+                adjusted_poses += 1
+
+        report = self.validate_welding_frames(
+            selected_frames,
+            clearance_mm,
+            densify=True,
+            context="generated welding path",
+        )
+        report.update(
+            {
+                "standoff_mm": float(standoff_mm),
+                "adjusted_orientation_poses": int(adjusted_poses),
+            }
+        )
+        return selected_frames, report
+
+    def validate_welding_frames(
+        self,
+        frames: list[np.ndarray],
+        clearance_mm: float,
+        densify: bool,
+        context: str,
+    ) -> dict:
+        if not frames:
+            raise WeldingCollisionError("No welding poses were available for collision checking.")
+        checked_frames = self.densify_frames(frames) if densify else frames
+        body_clearances, tcp_clearances = self.welding_frame_clearances(checked_frames)
+        body_failures = np.flatnonzero(body_clearances < clearance_mm - 1e-6)
+        tip_failures = np.flatnonzero(
+            tcp_clearances < -WELDING_TIP_PENETRATION_TOLERANCE_MM
+        )
+        if len(body_failures):
+            index = int(body_failures[0])
+            raise WeldingCollisionError(
+                f"Torch collision detected in the {context} at checked frame "
+                f"{index + 1}/{len(checked_frames)}: clearance is "
+                f"{body_clearances[index]:.1f} mm; {clearance_mm:.1f} mm is required."
+            )
+        if len(tip_failures):
+            index = int(tip_failures[0])
+            raise WeldingCollisionError(
+                f"Wire-tip penetration detected in the {context} at checked frame "
+                f"{index + 1}/{len(checked_frames)}: the TCP is "
+                f"{abs(tcp_clearances[index]):.1f} mm inside the workpiece."
+            )
+        return {
+            "collision_free": True,
+            "status": "clear",
+            "required_clearance_mm": float(clearance_mm),
+            "minimum_tool_clearance_mm": float(np.min(body_clearances)),
+            "minimum_tcp_clearance_mm": float(np.min(tcp_clearances)),
+            "checked_frames": int(len(checked_frames)),
+            "envelope_spheres": int(len(welding_torch_envelope().radii_mm)),
+        }
+
+    def welding_frame_clearances(
+        self,
+        frames: list[np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        envelope = welding_torch_envelope()
+        rotations = np.asarray([frame[:3, :3] for frame in frames], dtype=float)
+        origins = np.asarray([frame[:3, 3] for frame in frames], dtype=float)
+        sphere_centers = (
+            np.einsum("fij,sj->fsi", rotations, envelope.centers_tcp_mm)
+            + origins[:, np.newaxis, :]
+        )
+        body_distances = self.surface_distances(sphere_centers.reshape((-1, 3))).reshape(
+            (len(frames), -1)
+        )
+        body_clearances = np.min(
+            body_distances - envelope.radii_mm[np.newaxis, :],
+            axis=1,
+        )
+        tcp_clearances = self.surface_distances(origins)
+        return body_clearances, tcp_clearances
+
+    def surface_distances(self, points: np.ndarray) -> np.ndarray:
+        if self._implicit_distance is None:
+            from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
+
+            faces = np.column_stack(
+                (np.full(len(self.mesh.faces), 3, dtype=int), self.mesh.faces)
+            ).ravel()
+            self._collision_surface = pv.PolyData(
+                np.asarray(self.mesh.vertices, dtype=float),
+                faces,
+            )
+            self._implicit_distance = vtkImplicitPolyDataDistance()
+            self._implicit_distance.SetInput(self._collision_surface)
+        distances = np.fromiter(
+            (
+                float(self._implicit_distance.EvaluateFunction(point))
+                for point in np.asarray(points, dtype=float)
+            ),
+            dtype=float,
+            count=len(points),
+        )
+        return distances if self.signed_collision_distance else np.abs(distances)
+
+    def densify_frames(self, frames: list[np.ndarray]) -> list[np.ndarray]:
+        from scipy.spatial.transform import Rotation
+
+        if len(frames) < 2:
+            return [frame.copy() for frame in frames]
+        dense: list[np.ndarray] = []
+        angular_step = np.radians(WELDING_SWEEP_ANGULAR_STEP_DEG)
+        for start, end in zip(frames[:-1], frames[1:]):
+            relative_rotvec = Rotation.from_matrix(
+                start[:3, :3].T @ end[:3, :3]
+            ).as_rotvec()
+            linear_distance = float(np.linalg.norm(end[:3, 3] - start[:3, 3]))
+            angular_distance = float(np.linalg.norm(relative_rotvec))
+            steps = max(
+                1,
+                int(
+                    np.ceil(
+                        max(
+                            linear_distance / WELDING_SWEEP_LINEAR_STEP_MM,
+                            angular_distance / angular_step,
+                        )
+                    )
+                ),
+            )
+            for step in range(steps):
+                blend = step / steps
+                frame = np.eye(4)
+                frame[:3, :3] = start[:3, :3] @ Rotation.from_rotvec(
+                    relative_rotvec * blend
+                ).as_matrix()
+                frame[:3, 3] = start[:3, 3] * (1.0 - blend) + end[:3, 3] * blend
+                dense.append(frame)
+        dense.append(frames[-1].copy())
+        return dense
+
+    def surface_frame(self, point: np.ndarray, normal: np.ndarray) -> np.ndarray:
+        z_axis = self.normalize(normal)
+        reference = np.array([1.0, 0.0, 0.0], dtype=float)
+        x_axis = reference - z_axis * float(np.dot(reference, z_axis))
+        if float(np.linalg.norm(x_axis)) < 1e-9:
+            reference = np.array([0.0, 1.0, 0.0], dtype=float)
+            x_axis = reference - z_axis * float(np.dot(reference, z_axis))
+        x_axis = self.normalize(x_axis)
+        y_axis = self.normalize(np.cross(z_axis, x_axis))
+        x_axis = self.normalize(np.cross(y_axis, z_axis))
+        frame = np.eye(4)
+        frame[:3, 0] = x_axis
+        frame[:3, 1] = y_axis
+        frame[:3, 2] = z_axis
+        frame[:3, 3] = point
+        return frame
+
+    def rotate_frame_about_local_z(self, frame: np.ndarray, angle: float) -> np.ndarray:
+        cosine = float(np.cos(angle))
+        sine = float(np.sin(angle))
+        rotation = np.array(
+            [[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]],
+            dtype=float,
+        )
+        rotated = frame.copy()
+        rotated[:3, :3] = frame[:3, :3] @ rotation
+        return rotated
 
     def surface_raster(self, count: int, passes: int) -> list[tuple[np.ndarray, np.ndarray]]:
         passes = max(2, min(passes, count // 2))
@@ -283,7 +693,8 @@ class CadToolpathPlanner:
         projected = self.project_top(np.asarray([(x, y) for y in y_values for x in x_values], dtype=float))
         cycle = []
         depth = max(diameter * 1.5, min(15.0, self.extents[2] * 0.12))
-        for point, normal in projected:
+        normal = np.array([0.0, 0.0, 1.0], dtype=float)
+        for point, _surface_normal in projected:
             cycle.extend(
                 [
                     (point + normal * 18.0, normal),
@@ -354,6 +765,19 @@ class CadToolpathPlanner:
         return np.asarray(ordered, dtype=float)
 
     def project_top(self, xy_points: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+        return [sample for run in self.project_top_runs(xy_points) for sample in run]
+
+    def longest_projected_run(
+        self,
+        xy_points: np.ndarray,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        runs = self.project_top_runs(xy_points)
+        return max(runs, key=len) if runs else []
+
+    def project_top_runs(
+        self,
+        xy_points: np.ndarray,
+    ) -> list[list[tuple[np.ndarray, np.ndarray]]]:
         if not len(xy_points):
             return []
         ray_height = self.maximum[2] + max(10.0, self.extents[2] * 0.2)
@@ -370,7 +794,14 @@ class CadToolpathPlanner:
             if normal[2] < 0.0:
                 normal = -normal
             hits[int(ray_index)] = (np.asarray(location, dtype=float), self.normalize(normal))
-        return [hits[index] for index in range(len(xy_points)) if index in hits]
+        runs: list[list[tuple[np.ndarray, np.ndarray]]] = []
+        previous_index: int | None = None
+        for index in sorted(hits):
+            if previous_index is None or index != previous_index + 1:
+                runs.append([])
+            runs[-1].append(hits[index])
+            previous_index = index
+        return runs
 
     def closest_surface(self, points: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
         import trimesh
@@ -386,21 +817,7 @@ class CadToolpathPlanner:
         return samples
 
     def pose_from_surface(self, point: np.ndarray, normal: np.ndarray) -> list[float]:
-        z_axis = self.normalize(normal)
-        reference = np.array([1.0, 0.0, 0.0], dtype=float)
-        x_axis = reference - z_axis * float(np.dot(reference, z_axis))
-        if float(np.linalg.norm(x_axis)) < 1e-9:
-            reference = np.array([0.0, 1.0, 0.0], dtype=float)
-            x_axis = reference - z_axis * float(np.dot(reference, z_axis))
-        x_axis = self.normalize(x_axis)
-        y_axis = self.normalize(np.cross(z_axis, x_axis))
-        x_axis = self.normalize(np.cross(y_axis, z_axis))
-        frame = np.eye(4)
-        frame[:3, 0] = x_axis
-        frame[:3, 1] = y_axis
-        frame[:3, 2] = z_axis
-        frame[:3, 3] = point
-        return frame_xyzabc(frame)
+        return frame_xyzabc(self.surface_frame(point, normal))
 
     def resample_polyline(self, points: np.ndarray, count: int) -> np.ndarray:
         if len(points) < 2:
@@ -527,6 +944,7 @@ class CncRobotSimulation:
         mode: str = "machining",
         tcp_pose: list[float] | None = None,
         use_program_orientation: bool = False,
+        welding_clearance_mm: float = DEFAULT_WELDING_CLEARANCE_MM,
     ) -> dict:
         if len(poses) < 2:
             raise ValueError("Toolpath must contain at least two XYZABC poses.")
@@ -541,6 +959,11 @@ class CncRobotSimulation:
             raise ValueError("tcpPose must contain six finite flange-relative XYZABC values.")
         if unit_mode == "imperial":
             tcp_values[:3] *= MM_PER_INCH
+        welding_clearance_mm = float(welding_clearance_mm)
+        if not np.isfinite(welding_clearance_mm) or not 0.0 <= welding_clearance_mm <= MAX_WELDING_CLEARANCE_MM:
+            raise ValueError(
+                f"Torch clearance must be between 0 and {MAX_WELDING_CLEARANCE_MM:g} mm."
+            )
 
         with self.solve_lock:
             self.robot_model.configure_tool(mode, tcp_values)
@@ -551,6 +974,7 @@ class CncRobotSimulation:
                 stock,
                 mode,
                 use_program_orientation,
+                welding_clearance_mm,
             )
 
     def solve_configured(
@@ -561,6 +985,7 @@ class CncRobotSimulation:
         stock: dict | None,
         mode: str,
         use_program_orientation: bool,
+        welding_clearance_mm: float,
     ) -> dict:
         target_frames = [
             pose_to_frame_mm(pose, unit_mode, use_program_orientation)
@@ -571,6 +996,14 @@ class CncRobotSimulation:
         simulator, figure = self.robot_figure(path)
         q_values = simulator.robot_motion_q
         solved_targets = simulator.target_frames
+        collision_report = None
+        if mode == "welding":
+            collision_report = self.validate_welding_playback(
+                simulator,
+                stock,
+                unit_mode,
+                welding_clearance_mm,
+            )
         frames = [
             self.robot_frame(q, unit_mode, sampled_indices[index], pose_values[sampled_indices[index]])
             for index, q in enumerate(q_values)
@@ -582,6 +1015,7 @@ class CncRobotSimulation:
             q_values,
             feed_rate,
             unit_mode,
+            collision_report,
         )
         self.add_stock_to_figure(figure, stock, unit_mode, target_frames)
         self.style_figure(figure)
@@ -593,6 +1027,7 @@ class CncRobotSimulation:
             "figure": figure,
             "metrics": metrics,
             "warnings": warnings,
+            "collision": collision_report,
             "joint_names": [f"J{index + 1}" for index in range(self.robot_model.robot.n)],
             "link_names": [name for name in ROBOT_LINKS if self.has_link(name)],
             "unit_mode": unit_mode,
@@ -610,6 +1045,51 @@ class CncRobotSimulation:
         )
         figure_json = json.loads(pio.to_json(simulator.figure(), validate=False))
         return simulator, figure_json
+
+    def validate_welding_playback(
+        self,
+        simulator: robot_sim.RobotHtmlSimulator,
+        stock: dict | None,
+        unit_mode: str,
+        clearance_mm: float,
+    ) -> dict:
+        if not isinstance(stock, dict):
+            raise WeldingCollisionError(
+                "Welding collision checking requires an imported workpiece or fallback stock."
+            )
+        asset = self.workpieces.get(stock.get("assetId"))
+        if asset is None:
+            size = np.asarray(stock.get("size"), dtype=float)
+            if size.shape != (3,) or not np.all(np.isfinite(size)) or np.any(size <= 0.0):
+                raise ValueError("Stock size must contain three positive finite values.")
+            if unit_mode == "imperial":
+                size *= MM_PER_INCH
+            import trimesh
+
+            box = trimesh.creation.box(extents=size)
+            asset = WorkpieceMesh(
+                asset_id="fallback-stock",
+                filename="Fallback stock",
+                vertices_mm=np.asarray(box.vertices, dtype=float),
+                faces=np.asarray(box.faces, dtype=int),
+                size_mm=size,
+            )
+
+        workpiece_frame = self.workpiece_frame(stock, unit_mode)
+        workpiece_from_world = np.linalg.inv(workpiece_frame)
+        playback_frames = [
+            workpiece_from_world @ self.robot_model.tcp_frame_mm(q)
+            for q in simulator.playback_q
+        ]
+        planner = CadToolpathPlanner(asset)
+        report = planner.validate_welding_frames(
+            playback_frames,
+            clearance_mm,
+            densify=False,
+            context="actual IK playback",
+        )
+        report["validation"] = "actual_ik_playback"
+        return report
 
     def robot_frame(
         self,
@@ -650,6 +1130,7 @@ class CncRobotSimulation:
         q_values: list[np.ndarray],
         feed_rate: float,
         unit_mode: str,
+        collision_report: dict | None,
     ) -> tuple[dict, list[str]]:
         points_mm = np.asarray([frame[:3, 3] for frame in target_frames], dtype=float)
         segment_lengths = np.linalg.norm(np.diff(points_mm, axis=0), axis=1)
@@ -700,6 +1181,17 @@ class CncRobotSimulation:
             "max_joint_step_deg": max_joint_step_deg,
             "max_tcp_error_mm": max_tcp_error_mm,
             "joint_limit_margin_deg": joint_margin_deg,
+            "collision_status": (
+                collision_report.get("status") if collision_report else "not_checked"
+            ),
+            "minimum_tool_clearance_mm": (
+                collision_report.get("minimum_tool_clearance_mm")
+                if collision_report
+                else None
+            ),
+            "collision_checked_frames": (
+                collision_report.get("checked_frames") if collision_report else 0
+            ),
             "status": "warning" if warnings else "ready",
         }
         return metrics, warnings
@@ -959,6 +1451,9 @@ class Handler(BaseHTTPRequestHandler):
             mode = payload.get("mode", "machining")
             tcp_pose = payload.get("tcpPose")
             use_program_orientation = bool(payload.get("useProgramOrientation", False))
+            welding_clearance = float(
+                payload.get("weldingClearanceMm", DEFAULT_WELDING_CLEARANCE_MM)
+            )
             self.send_json(
                 200,
                 self.simulation.solve(
@@ -969,6 +1464,7 @@ class Handler(BaseHTTPRequestHandler):
                     mode,
                     tcp_pose,
                     use_program_orientation,
+                    welding_clearance,
                 ),
             )
         except Exception as exc:
@@ -1011,13 +1507,21 @@ class Handler(BaseHTTPRequestHandler):
             point_count = int(payload.get("pointCount", 120))
             passes = int(payload.get("passes", 8))
             tool_diameter = float(payload.get("toolDiameterMm", 6.0))
+            welding_clearance = float(
+                payload.get("weldingClearanceMm", DEFAULT_WELDING_CLEARANCE_MM)
+            )
+            welding_standoff = float(
+                payload.get("weldingStandoffMm", DEFAULT_WELDING_STANDOFF_MM)
+            )
             planner = CadToolpathPlanner(asset)
-            poses, warnings = planner.generate(
+            poses, warnings, collision_report = planner.generate(
                 mode,
                 operation,
                 point_count,
                 passes,
                 tool_diameter,
+                welding_clearance,
+                welding_standoff,
             )
             recommendation = recommend_machining_tool(asset, operation)
             self.send_json(
@@ -1027,6 +1531,7 @@ class Handler(BaseHTTPRequestHandler):
                     "poses": poses,
                     "surfaceFollowing": True,
                     "warnings": warnings,
+                    "collision": collision_report,
                     "stockSizeMm": [
                         float(value) for value in automatic_stock_size_mm(asset)
                     ],

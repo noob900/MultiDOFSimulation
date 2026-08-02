@@ -11,9 +11,13 @@ cnc_workstation/
 |-- web/
 |   |-- index.html
 |   |-- app.css
-|   `-- app.js
+|   |-- app.js
+|   |-- cad_viewer.js
+|   `-- vendor/three*.js
 `-- tests/
-    `-- browser_smoke.mjs
+    |-- browser_smoke.mjs
+    |-- cad_viewer_audit.mjs
+    `-- interaction_audit.mjs
 ```
 
 The server imports shared robot kinematics from
@@ -53,6 +57,29 @@ Program start/end poses are workpiece-local and are transformed through this
 frame before IK. If no CAD model is imported, the fallback stock box uses the
 same workpiece frame.
 
+Workpiece and TCP XYZABC fields update live. Input is debounced while typing;
+after the value is committed, geometry-driven path generation, IK, frames,
+tool placement, and collision checks run automatically without pressing
+Compute. A revision guard discards stale results when coordinates are edited
+again before an earlier solve finishes.
+
+## CAD Placement Viewport
+
+The workcell is rendered with a local Three.js CAD viewport instead of the
+Plotly animation surface. It supports mouse-wheel zoom, orbit, pan, fitted
+ISO/front/top cameras, mesh picking, and direct frame placement.
+
+Choose **Workpiece** or **TCP / Tool** in the Placement toolbar. **Move** shows
+XYZ translation arrows and **Rotate** shows rotation rings. Transform space can
+be World or Local, with optional fine/normal/coarse snapping. Clicking the
+workpiece or tool also selects it. During a drag, the mesh, toolpath, frame,
+and matching XYZABC fields move immediately. Releasing the handle commits the
+pose and automatically recalculates CAD path generation, IK, tool placement,
+and welding collision clearance.
+
+The Three.js runtime and controls are pinned in `web/vendor`, so the viewport
+does not require a CDN or internet connection while the local server runs.
+
 ## Tool And Frame Convention
 
 `TCP XYZABC relative to robot flange` is a true flange-to-TCP transform used
@@ -80,6 +107,26 @@ with a path calculated from the imported surface:
 - **Welding:** projected line seams, projected curved seams, and
   surface-contour seams.
 
+### Welding Collision Guard
+
+Welding paths are checked against the imported CAD mesh with a conservative
+multi-sphere envelope fitted to the actual Fronius MTB500i visual geometry.
+Only the final 2 mm wire-contact region is excluded from the torch-body
+envelope. `Torch Clearance` sets the required body-to-workpiece gap and `TCP
+Standoff` sets the wire-tip distance along the selected surface normal.
+
+For projected line and curve seams, the planner tests continuous torch
+azimuths and nearby surface strips. It keeps the nearest collision-free seam
+and reports any automatic shift in Messages. Motion between programmed poses
+is swept at 5 mm / 5 degree intervals. After IK, all joint-interpolated
+playback frames are checked again against the workpiece. Compute fails instead
+of displaying the motion when the torch body collides or the TCP penetrates the
+model. The minimum verified torch clearance is shown below the workcell.
+
+This guard currently covers the welding torch and workpiece. Full-cell checks
+for robot links, fixtures, self-collision, cables, and external axes still need
+to be completed before a program can be considered production-ready.
+
 For 3D carving, a ball-nose cutter follows a top-projected height map while
 remaining aligned with workpiece +Z. This is suitable for three-axis-accessible
 statue and relief geometry. Undercuts require another indexed workpiece setup.
@@ -104,4 +151,16 @@ With the server running:
 
 ```powershell
 node Slicing\cnc_workstation\tests\browser_smoke.mjs
+node Slicing\cnc_workstation\tests\cad_viewer_audit.mjs
+node Slicing\cnc_workstation\tests\interaction_audit.mjs
+.\.venv\Scripts\python.exe -m unittest discover -s Slicing\cnc_workstation\tests -p "test_*.py" -v
 ```
+
+The smoke test covers machining, real STL import, collision-checked welding,
+and mobile layout. The CAD audit checks nonblank robot pixels, wheel zoom,
+placement gizmo settings, workpiece/TCP commits, live IK recomputation, and
+animated robot mesh movement. The interaction audit clicks calculators, unit
+and mode controls, camera views, playback controls, tabs, visibility toggles,
+Reset, and both export buttons while checking browser exceptions and failed
+network requests. The Python tests exercise every CAD machining and welding
+strategy.

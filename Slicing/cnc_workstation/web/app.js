@@ -31,6 +31,8 @@ const defaults = {
     workpiecePose: [950, 0, 220, 0, 0, 0],
     stockSize: [320, 360, 80],
     pathWidth: 240,
+    weldingClearance: 3,
+    weldingStandoff: 2,
     machiningTcp: [300, 0, 0, 0, -90, 0],
     weldingTcp: [451.850464, 0, -85.514587, 0, -24, 0]
   },
@@ -45,6 +47,8 @@ const defaults = {
     workpiecePose: [37.40, 0, 8.66, 0, 0, 0],
     stockSize: [12.60, 14.17, 3.15],
     pathWidth: 9.45,
+    weldingClearance: 0.118,
+    weldingStandoff: 0.079,
     machiningTcp: [11.811, 0, 0, 0, -90, 0],
     weldingTcp: [17.789, 0, -3.367, 0, -24, 0]
   }
@@ -56,13 +60,21 @@ const state = {
   workpieceAssetId: null,
   workpieceFilename: null,
   workpieceFrame: null,
+  tcpFromFlange: null,
   surfaceFollowing: false,
+  collisionReport: null,
   program: [],
   robotFrames: [],
   figureFrameCount: 0,
   playIndex: 0,
   playTimer: null,
   playing: false,
+  animationRequestId: 0,
+  programRevision: 0,
+  computeInFlight: false,
+  liveComputeTimer: null,
+  liveComputePending: false,
+  liveUpdateLabel: 'Pose',
   dirty: true,
   metrics: null,
   messages: []
@@ -106,7 +118,11 @@ const els = {
   messageList: byId('messageList'),
   showFrames: byId('showFrames'),
   showToolpath: byId('showToolpath'),
-  showStock: byId('showStock')
+  showStock: byId('showStock'),
+  editTarget: byId('editTarget'),
+  transformSpace: byId('transformSpace'),
+  transformSnap: byId('transformSnap'),
+  transformReadout: byId('transformReadout')
 };
 
 Object.assign(els, {
@@ -119,6 +135,8 @@ Object.assign(els, {
   weldCurrent: byId('weldCurrent'),
   shieldingGas: byId('shieldingGas'),
   gasFlow: byId('gasFlow'),
+  weldingClearance: byId('weldingClearance'),
+  weldingStandoff: byId('weldingStandoff'),
   workpieceFile: byId('workpieceFile'),
   uploadWorkpiece: byId('uploadWorkpiece'),
   workpieceStatus: byId('workpieceStatus')
@@ -133,18 +151,43 @@ const workpiecePoseInputs = poseAxes.map((axis) => byId(`workpiece${axis}`));
 const tcpPoseInputs = poseAxes.map((axis) => byId(`tcp${axis}`));
 const stockSizeInputs = ['X', 'Y', 'Z'].map((axis) => byId(`stockSize${axis}`));
 const simulationInputs = [
+  els.toolType,
   els.pathType,
   els.pathPoints,
   els.pathPasses,
   els.pathWidth,
+  els.weldingClearance,
+  els.weldingStandoff,
   els.autoToolSelection,
   els.autoStockSize,
   ...startPoseInputs,
   ...endPoseInputs,
-  ...workpiecePoseInputs,
-  ...tcpPoseInputs,
   ...stockSizeInputs
 ];
+
+let cadViewer = null;
+let resolveCadViewerReady;
+const cadViewerReady = new Promise((resolve) => {
+  resolveCadViewerReady = resolve;
+});
+
+function initializeCadViewer() {
+  if (cadViewer || !window.CadWorkcellViewer) {
+    return;
+  }
+  cadViewer = new window.CadWorkcellViewer(els.realRobotViewer, {
+    onTransform: handleCadTransform,
+    onSelectionChange: handleCadSelection
+  });
+  applyCadTransformSettings();
+  refreshTransformReadout();
+  resolveCadViewerReady(cadViewer);
+}
+
+window.addEventListener('cad-workcell-viewer-ready', initializeCadViewer, {once: true});
+if (window.CadWorkcellViewer) {
+  initializeCadViewer();
+}
 
 function setUnitMode(mode) {
   state.unitMode = mode;
@@ -154,6 +197,7 @@ function setUnitMode(mode) {
   populateMaterials();
   applyDefaults();
   updateUnitLabels();
+  updateCadUnitControls();
   calculate();
   markProgramDirty('Units changed. Compute the robot program again.');
 }
@@ -169,6 +213,9 @@ function setOperationMode(mode, resetTool = true) {
   });
   document.querySelectorAll('[data-machining-only]').forEach((element) => {
     element.hidden = mode !== 'machining';
+  });
+  document.querySelectorAll('[data-welding-only]').forEach((element) => {
+    element.hidden = mode !== 'welding';
   });
   const welding = mode === 'welding';
   byId('brandSubtitle').textContent = welding
@@ -187,7 +234,9 @@ function setOperationMode(mode, resetTool = true) {
   if (resetTool) {
     const preset = defaults[state.unitMode];
     setInputValues(tcpPoseInputs, welding ? preset.weldingTcp : preset.machiningTcp);
+    previewCadPoseFromInputs('tcp');
   }
+  refreshTransformReadout();
   calculateActiveProcess();
   markProgramDirty(`${welding ? 'Welding' : 'Machining'} mode selected. Compute the robot program.`);
 }
@@ -233,6 +282,8 @@ function applyDefaults() {
   els.pathPoints.value = 90;
   els.pathPasses.value = 8;
   els.pathWidth.value = preset.pathWidth;
+  els.weldingClearance.value = preset.weldingClearance;
+  els.weldingStandoff.value = preset.weldingStandoff;
   setInputValues(startPoseInputs, preset.startPose);
   setInputValues(endPoseInputs, preset.endPose);
   setInputValues(workpiecePoseInputs, preset.workpiecePose);
@@ -266,6 +317,8 @@ function updateUnitLabels() {
   els.mrrUnit.textContent = metric ? 'mm3/min' : 'in3/min';
   byId('wireFeedUnit').textContent = metric ? 'm/min' : 'in/min';
   byId('weldTravelUnit').textContent = metric ? 'mm/min' : 'in/min';
+  els.weldingClearance.max = metric ? '25' : '0.984';
+  els.weldingStandoff.max = metric ? '15' : '0.591';
   els.rpmFormula.textContent = metric
     ? 'RPM = (1000 x Vc) / (pi x D)'
     : 'RPM = (12 x SFM) / (pi x D)';
@@ -281,6 +334,9 @@ function resetWeldingInputs() {
   els.weldCurrent.value = 220;
   els.shieldingGas.value = 'Ar / CO2 82/18';
   els.gasFlow.value = 16;
+  const preset = defaults[state.unitMode];
+  els.weldingClearance.value = preset.weldingClearance;
+  els.weldingStandoff.value = preset.weldingStandoff;
   calculateWelding();
 }
 
@@ -367,8 +423,14 @@ function generateProgram() {
   const requestedPoints = clampInteger(numericValue(els.pathPoints), 2, 1000);
   const passes = clampInteger(numericValue(els.pathPasses), 2, 60);
   const width = numericValue(els.pathWidth);
+  const weldingClearance = numericValue(els.weldingClearance);
+  const weldingStandoff = numericValue(els.weldingStandoff);
+  const weldingSetupInvalid = state.mode === 'welding' && (
+    !Number.isFinite(weldingClearance) || weldingClearance < 0 ||
+    !Number.isFinite(weldingStandoff) || weldingStandoff < 0
+  );
 
-  if (!start || !end || !workpiecePose || !Number.isFinite(width) || width <= 0) {
+  if (!start || !end || !workpiecePose || !Number.isFinite(width) || width <= 0 || weldingSetupInvalid) {
     setRobotStatus('Enter valid program poses, workpiece XYZABC, and path width.', 'error');
     return false;
   }
@@ -399,11 +461,15 @@ function generateProgram() {
   }
   poses = poses.map((pose) => transformPoseByFrame(pose, workpiecePose));
   poses = orientPosesForTcp(poses);
+  if (state.mode === 'welding' && !state.workpieceAssetId && weldingStandoff > 0) {
+    poses = poses.map((pose) => offsetPoseAlongTcpZ(pose, weldingStandoff));
+  }
   state.program = poses.map((pose, index) => ({
     index,
     pose
   }));
   state.surfaceFollowing = false;
+  state.collisionReport = null;
   const travel = cartesianTravel(state.program.map((frame) => frame.pose));
   els.pathSummary.textContent =
     `${state.program.length} poses | ${formatNumber(travel, 1)} ${state.unitMode === 'metric' ? 'mm' : 'in'} | TCP X outward, Z up`;
@@ -420,6 +486,8 @@ async function generateCadProgram() {
   }
   const diameter = numericValue(els.toolDiameter);
   const toolDiameterMm = state.unitMode === 'metric' ? diameter : diameter * 25.4;
+  const weldingClearanceMm = lengthToMm(numericValue(els.weldingClearance));
+  const weldingStandoffMm = lengthToMm(numericValue(els.weldingStandoff));
   const response = await fetch('/generate-cad-toolpath', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -430,6 +498,8 @@ async function generateCadProgram() {
       pointCount: clampInteger(numericValue(els.pathPoints), 8, 1000),
       passes: clampInteger(numericValue(els.pathPasses), 1, 30),
       toolDiameterMm,
+      weldingClearanceMm,
+      weldingStandoffMm,
       autoToolSelection: els.autoToolSelection.checked
     })
   });
@@ -448,6 +518,7 @@ async function generateCadProgram() {
   const transformed = localPoses.map((pose) => transformPoseByFrame(pose, workpiecePose));
   state.program = transformed.map((pose, index) => ({index, pose}));
   state.surfaceFollowing = Boolean(payload.surfaceFollowing);
+  state.collisionReport = payload.collision || null;
   if (els.autoStockSize.checked) {
     applyAutomaticStock(payload.stockSizeMm);
   }
@@ -456,8 +527,11 @@ async function generateCadProgram() {
   }
   (payload.warnings || []).forEach((warning) => logMessage(warning, 'warning'));
   const travel = cartesianTravel(state.program.map((frame) => frame.pose));
+  const clearanceSummary = payload.collision
+    ? ` | ${formatLengthFromMm(payload.collision.minimum_tool_clearance_mm)} planned clearance`
+    : '';
   els.pathSummary.textContent =
-    `${state.program.length} surface poses | ${formatNumber(travel, 1)} ${state.unitMode === 'metric' ? 'mm' : 'in'}`;
+    `${state.program.length} surface poses | ${formatNumber(travel, 1)} ${state.unitMode === 'metric' ? 'mm' : 'in'}${clearanceSummary}`;
   byId('strategyStatus').textContent =
     `${state.workpieceFilename} | ${els.pathType.options[els.pathType.selectedIndex].text}`;
 }
@@ -604,6 +678,16 @@ function interpolatePose(start, end, blend) {
   });
 }
 
+function offsetPoseAlongTcpZ(pose, distance) {
+  const rotation = rotationFromAbc(pose.slice(3));
+  return [
+    pose[0] + rotation[0][2] * distance,
+    pose[1] + rotation[1][2] * distance,
+    pose[2] + rotation[2][2] * distance,
+    ...pose.slice(3)
+  ];
+}
+
 function orientPosesForTcp(poses) {
   return poses.map((pose) => {
     let toolX = normalizeVector([pose[0], pose[1], 0]);
@@ -640,6 +724,120 @@ function abcFromRotation(rotation) {
   return [a, b, c].map((value) => value * 180 / Math.PI);
 }
 
+function solvedFrameForAnimationIndex(animationIndex = state.playIndex) {
+  if (!state.robotFrames.length) {
+    return null;
+  }
+  const solvedIndex = state.figureFrameCount <= 1
+    ? 0
+    : Math.round(animationIndex / (state.figureFrameCount - 1) * (state.robotFrames.length - 1));
+  return state.robotFrames[Math.max(0, Math.min(state.robotFrames.length - 1, solvedIndex))];
+}
+
+function namedFramePose(frame, name) {
+  return frame?.frame_origins?.find((record) => record.name === name)?.xyzabc || null;
+}
+
+function cadViewerContext(animationIndex = state.playIndex) {
+  const frame = solvedFrameForAnimationIndex(animationIndex);
+  return {
+    unitMode: state.unitMode,
+    workpieceWorldPose: state.workpieceFrame || readValues(workpiecePoseInputs),
+    flangeWorldPose: namedFramePose(frame, 'Robot flange'),
+    tcpWorldPose: namedFramePose(frame, 'TCP')
+  };
+}
+
+function handleCadSelection(target) {
+  els.editTarget.value = target;
+  refreshTransformReadout(target);
+}
+
+function handleCadTransform({target, pose, phase}) {
+  if (!Array.isArray(pose) || pose.length !== 6 || !pose.every(Number.isFinite)) {
+    return;
+  }
+  const inputs = target === 'tcp' ? tcpPoseInputs : workpiecePoseInputs;
+  const label = target === 'tcp' ? 'TCP pose' : 'Workpiece pose';
+  if (phase === 'start') {
+    cancelScheduledLiveCompute();
+    state.liveComputePending = false;
+    state.programRevision += 1;
+    state.dirty = true;
+    state.collisionReport = null;
+    pausePlayback();
+    setRobotStatus(`${label} is being edited in the CAD viewport.`, 'working');
+    return;
+  }
+
+  setInputValues(inputs, pose.map((value, index) =>
+    Number(value.toFixed(index < 3 ? 4 : 3))
+  ));
+  refreshTransformReadout(target, pose);
+  if (phase === 'change') {
+    return;
+  }
+
+  markProgramDirty(`${label} changed. Updating the path, IK, and simulation...`);
+  scheduleLivePoseCompute(label, 0);
+}
+
+function previewCadPoseFromInputs(target) {
+  if (!cadViewer) {
+    return;
+  }
+  const inputs = target === 'tcp' ? tcpPoseInputs : workpiecePoseInputs;
+  const pose = readValues(inputs);
+  if (!pose) {
+    return;
+  }
+  cadViewer.previewPose(target, pose, cadViewerContext());
+  refreshTransformReadout(target, pose);
+}
+
+function refreshTransformReadout(target = els.editTarget.value, pose = null) {
+  const values = pose || readValues(target === 'tcp' ? tcpPoseInputs : workpiecePoseInputs);
+  if (!values) {
+    els.transformReadout.textContent = `${target === 'tcp' ? 'TCP' : 'Workpiece'} XYZABC`;
+    return;
+  }
+  const decimals = state.unitMode === 'metric' ? 1 : 3;
+  const formatted = values.map((value, index) => formatNumber(value, index < 3 ? decimals : 1));
+  els.transformReadout.textContent =
+    `${target === 'tcp' ? 'TCP / Tool' : 'Workpiece'} | ` +
+    `X ${formatted[0]}  Y ${formatted[1]}  Z ${formatted[2]}  ` +
+    `A ${formatted[3]}  B ${formatted[4]}  C ${formatted[5]}`;
+}
+
+function applyCadTransformSettings() {
+  if (!cadViewer) {
+    return;
+  }
+  cadViewer.selectTarget(els.editTarget.value, false);
+  const activeMode = document.querySelector('[data-transform-mode].active')?.dataset.transformMode || 'translate';
+  cadViewer.setTransformMode(activeMode);
+  cadViewer.setTransformSpace(els.transformSpace.value);
+  const snap = els.transformSnap.value;
+  const imperial = state.unitMode === 'imperial';
+  const presets = {
+    off: [Number.NaN, Number.NaN],
+    fine: [imperial ? 1.27 : 1, 1],
+    normal: [imperial ? 6.35 : 5, 5],
+    coarse: [imperial ? 12.7 : 10, 15]
+  };
+  cadViewer.setSnap(...(presets[snap] || presets.off));
+}
+
+function updateCadUnitControls() {
+  const imperial = state.unitMode === 'imperial';
+  const options = els.transformSnap.options;
+  options[1].textContent = imperial ? '0.05 in / 1 deg' : '1 mm / 1 deg';
+  options[2].textContent = imperial ? '0.25 in / 5 deg' : '5 mm / 5 deg';
+  options[3].textContent = imperial ? '0.5 in / 15 deg' : '10 mm / 15 deg';
+  applyCadTransformSettings();
+  refreshTransformReadout();
+}
+
 function cross(left, right) {
   return [
     left[1] * right[2] - left[2] * right[1],
@@ -671,16 +869,25 @@ function cartesianTravel(poses) {
   return travel;
 }
 
-async function computeRobotProgram() {
+async function computeRobotProgram({liveUpdate = false} = {}) {
+  if (state.computeInFlight) {
+    state.liveComputePending = true;
+    return false;
+  }
+  if (!liveUpdate) {
+    cancelScheduledLiveCompute();
+  }
   if (!generateProgram()) {
-    return;
+    return false;
   }
   if (window.location.protocol === 'file:') {
     setRobotStatus('Open this page through cnc_workstation/server.py to run IK.', 'error');
     logMessage('Robot server is unavailable because the page was opened as a file.', 'error');
-    return;
+    return false;
   }
 
+  const computeRevision = state.programRevision;
+  state.computeInFlight = true;
   stopPlayback(false);
   setComputeLoading(true);
 
@@ -688,6 +895,9 @@ async function computeRobotProgram() {
     if (state.workpieceAssetId) {
       setRobotStatus('Generating a geometry-driven toolpath from the imported workpiece...', 'working');
       await generateCadProgram();
+    }
+    if (computeRevision !== state.programRevision) {
+      return false;
     }
     setRobotStatus(`Solving ${state.mode} IK for ${state.program.length} programmed poses...`, 'working');
     logMessage(`${state.mode === 'welding' ? 'Welding' : 'Machining'} IK solve started for ${state.program.length} poses.`);
@@ -705,12 +915,16 @@ async function computeRobotProgram() {
         feedRate: activeTravelRate(),
         stock: readStock(),
         tcpPose,
-        useProgramOrientation: state.surfaceFollowing
+        useProgramOrientation: state.surfaceFollowing,
+        weldingClearanceMm: lengthToMm(numericValue(els.weldingClearance))
       })
     });
     const payload = await response.json();
     if (!response.ok || !payload.ok) {
       throw new Error(payload.error || 'Robot IK solve failed.');
+    }
+    if (computeRevision !== state.programRevision) {
+      return false;
     }
 
     state.robotFrames = payload.frames || [];
@@ -718,11 +932,20 @@ async function computeRobotProgram() {
       ? payload.figure.frames.length
       : state.robotFrames.length;
     state.metrics = payload.metrics || null;
+    state.collisionReport = payload.collision || state.collisionReport;
     state.workpieceFrame = payload.workpiece_frame || null;
+    state.tcpFromFlange = payload.tcp_from_flange || null;
     state.playIndex = 0;
     state.dirty = false;
     await renderRobotFigure(payload.figure);
     updateMetrics(payload.metrics);
+    if (payload.collision) {
+      const travel = cartesianTravel(state.program.map((frame) => frame.pose));
+      els.pathSummary.textContent =
+        `${state.program.length} surface poses | ${formatNumber(travel, 1)} ` +
+        `${state.unitMode === 'metric' ? 'mm' : 'in'} | ` +
+        `${formatLengthFromMm(payload.collision.minimum_tool_clearance_mm)} verified clearance`;
+    }
     renderProgramTable();
     updateFrameReadout(0);
     configureTimeline();
@@ -737,12 +960,25 @@ async function computeRobotProgram() {
         'ready'
       );
       logMessage(`IK solved. Maximum TCP error ${formatNumber(payload.metrics.max_tcp_error_mm, 2)} mm.`);
+      if (payload.collision) {
+        logMessage(
+          `Collision check clear across ${payload.collision.checked_frames} playback frames; ` +
+          `minimum torch clearance ${formatLengthFromMm(payload.collision.minimum_tool_clearance_mm)}.`
+        );
+      }
     }
+    return true;
   } catch (error) {
     setRobotStatus(`IK failed: ${error.message}`, 'error');
     logMessage(`IK failed: ${error.message}`, 'error');
+    return false;
   } finally {
+    state.computeInFlight = false;
     setComputeLoading(false);
+    if (state.liveComputePending) {
+      state.liveComputePending = false;
+      scheduleLivePoseCompute(state.liveUpdateLabel, 0);
+    }
   }
 }
 
@@ -811,19 +1047,24 @@ async function renderRobotFigure(figure) {
   if (!figure) {
     throw new Error('Robot server returned no 3D figure.');
   }
-  if (!window.Plotly) {
-    throw new Error('Plotly could not load. Check the internet connection and refresh the page.');
+  state.animationRequestId += 1;
+  const viewer = await cadViewerReady;
+  viewer.setFigure(figure, cadViewerContext(0));
+  viewer.selectTarget(els.editTarget.value, false);
+  applyCadTransformSettings();
+  refreshTransformReadout();
+}
+
+function clearRobotFigure() {
+  state.animationRequestId += 1;
+  if (cadViewer) {
+    cadViewer.clear();
+    return;
   }
-  Plotly.purge(els.realRobotViewer);
-  await Plotly.react(
-    els.realRobotViewer,
-    figure.data,
-    figure.layout,
-    figure.config || {scrollZoom: true, responsive: true, displaylogo: false}
-  );
-  if (figure.frames && figure.frames.length) {
-    await Plotly.addFrames(els.realRobotViewer, figure.frames);
-  }
+  const placeholder = document.createElement('div');
+  placeholder.className = 'viewer-placeholder';
+  placeholder.textContent = 'The KUKA robot cell will appear here after IK is computed.';
+  els.realRobotViewer.replaceChildren(placeholder);
 }
 
 function configureTimeline() {
@@ -887,19 +1128,15 @@ async function goToFrame(index) {
     return;
   }
   const nextIndex = Math.max(0, Math.min(state.figureFrameCount - 1, Math.round(index)));
+  const requestId = ++state.animationRequestId;
   state.playIndex = nextIndex;
   els.timeline.value = String(nextIndex);
   updateFrameCounter();
+  cadViewer.setFrame(nextIndex, cadViewerContext(nextIndex));
   updateFrameReadout(nextIndex);
-  await Plotly.animate(
-    els.realRobotViewer,
-    [String(nextIndex)],
-    {
-      frame: {duration: 0, redraw: true},
-      transition: {duration: 0},
-      mode: 'immediate'
-    }
-  );
+  if (requestId !== state.animationRequestId) {
+    return;
+  }
   applySceneVisibility();
 }
 
@@ -997,78 +1234,85 @@ function updateMetrics(metrics) {
   byId('metricCycle').textContent = formatDuration(metrics.cycle_time_s);
   byId('metricJointStep').textContent = `${formatNumber(metrics.max_joint_step_deg, 1)} deg`;
   byId('metricTcpError').textContent = `${formatNumber(metrics.max_tcp_error_mm, 2)} mm`;
+  byId('metricToolClearance').textContent = Number.isFinite(metrics.minimum_tool_clearance_mm)
+    ? formatLengthFromMm(metrics.minimum_tool_clearance_mm)
+    : '--';
 }
 
 function resetMetrics() {
-  ['metricProgram', 'metricIk', 'metricTravel', 'metricCycle', 'metricJointStep', 'metricTcpError']
+  [
+    'metricProgram',
+    'metricIk',
+    'metricTravel',
+    'metricCycle',
+    'metricJointStep',
+    'metricTcpError',
+    'metricToolClearance'
+  ]
     .forEach((id) => {
       byId(id).textContent = '--';
     });
 }
 
 function setCamera(view) {
-  if (!window.Plotly || !els.realRobotViewer.data) {
+  if (!cadViewer || !hasSolvedRobot()) {
     return;
   }
-  const cameras = {
-    iso: {eye: {x: 1.65, y: -1.55, z: 1.05}, up: {x: 0, y: 0, z: 1}},
-    front: {eye: {x: 0, y: -2.2, z: 0.35}, up: {x: 0, y: 0, z: 1}},
-    top: {eye: {x: 0.01, y: -0.01, z: 2.5}, up: {x: 0, y: 1, z: 0}}
-  };
-  if (view === 'fit') {
-    void Plotly.relayout(els.realRobotViewer, {
-      'scene.xaxis.autorange': true,
-      'scene.yaxis.autorange': true,
-      'scene.zaxis.autorange': true
-    });
-    return;
-  }
-  void Plotly.relayout(els.realRobotViewer, {'scene.camera': cameras[view]});
+  cadViewer.setCamera(view);
 }
 
 function applySceneVisibility() {
-  if (!window.Plotly || !els.realRobotViewer.data) {
+  if (!cadViewer || !els.realRobotViewer.data) {
     return;
   }
-  const frameIndices = [];
-  const pathIndices = [];
-  const stockIndices = [];
-  els.realRobotViewer.data.forEach((trace, index) => {
-    const name = String(trace.name || '');
-    if (/(^| )([XYZ])$/.test(name)) {
-      frameIndices.push(index);
-    }
-    if (name === 'Surface path' || name.includes('Path point') || name.includes('Target')) {
-      pathIndices.push(index);
-    }
-    if (name.startsWith('Stock') || name.startsWith('Workpiece')) {
-      stockIndices.push(index);
-    }
+  cadViewer.setVisibility({
+    frames: els.showFrames.checked,
+    path: els.showToolpath.checked,
+    stock: els.showStock.checked
   });
-  restyleVisibility(frameIndices, els.showFrames.checked);
-  restyleVisibility(pathIndices, els.showToolpath.checked);
-  restyleVisibility(stockIndices, els.showStock.checked);
 }
 
-function restyleVisibility(indices, visible) {
-  if (indices.length) {
-    void Plotly.restyle(els.realRobotViewer, {visible}, indices);
+function cancelScheduledLiveCompute() {
+  if (state.liveComputeTimer) {
+    window.clearTimeout(state.liveComputeTimer);
+    state.liveComputeTimer = null;
   }
+}
+
+function scheduleLivePoseCompute(label, delay = 650) {
+  cancelScheduledLiveCompute();
+  state.liveUpdateLabel = label;
+  setRobotStatus(`${label} changed. Live recompute queued...`, 'working');
+  state.liveComputeTimer = window.setTimeout(() => {
+    state.liveComputeTimer = null;
+    if (state.computeInFlight) {
+      state.liveComputePending = true;
+      return;
+    }
+    void computeRobotProgram({liveUpdate: true});
+  }, Math.max(0, delay));
 }
 
 function markProgramDirty(message = 'Program changed. Press Compute to update IK and simulation.') {
+  state.programRevision += 1;
   generateProgram();
+  state.collisionReport = null;
   state.dirty = true;
   pausePlayback();
   setRobotStatus(message, 'warning');
 }
 
 function resetSimulation() {
+  cancelScheduledLiveCompute();
+  state.liveComputePending = false;
+  state.programRevision += 1;
   const preset = defaults[state.unitMode];
   els.pathType.value = state.mode === 'welding' ? 'seam_line' : 'carving_3d';
   els.pathPoints.value = 90;
   els.pathPasses.value = 8;
   els.pathWidth.value = preset.pathWidth;
+  els.weldingClearance.value = preset.weldingClearance;
+  els.weldingStandoff.value = preset.weldingStandoff;
   setInputValues(startPoseInputs, preset.startPose);
   setInputValues(endPoseInputs, preset.endPose);
   setInputValues(workpiecePoseInputs, preset.workpiecePose);
@@ -1078,6 +1322,8 @@ function resetSimulation() {
   state.figureFrameCount = 0;
   state.playIndex = 0;
   state.workpieceFrame = null;
+  state.tcpFromFlange = null;
+  state.collisionReport = null;
   state.dirty = true;
   stopPlayback(false);
   configureTimeline();
@@ -1085,6 +1331,7 @@ function resetSimulation() {
   setJointValues([]);
   els.programBody.replaceChildren();
   byId('frameOriginsBody').replaceChildren();
+  clearRobotFigure();
   generateProgram();
   setRobotStatus(`Default ${state.mode} program loaded. Press Compute Robot Program.`, 'warning');
   logMessage(`Simulation inputs reset to the default ${state.mode} operation.`);
@@ -1173,21 +1420,40 @@ function exportJson() {
     operation: els.pathType.value,
     process: state.mode === 'machining'
       ? {
+          material: els.material.value,
+          tool_type: els.toolType.value,
+          tool_diameter: numericValue(els.toolDiameter),
+          flutes: numericValue(els.flutes),
+          cutting_speed: numericValue(els.cuttingSpeed),
+          chip_load: numericValue(els.chipLoad),
+          axial_depth: numericValue(els.axialDepth),
+          radial_depth: numericValue(els.radialDepth),
           spindle_rpm: Number(String(els.rpm.textContent).replaceAll(',', '')),
-          feed_rate: Number(els.feedRate.dataset.rawValue || 0)
+          feed_rate: Number(els.feedRate.dataset.rawValue || 0),
+          material_removal_rate: Number(String(els.mrr.textContent).replaceAll(',', ''))
         }
       : {
           process: els.weldingProcess.value,
+          material: els.weldingMaterial.value,
+          wire_diameter: numericValue(els.wireDiameter),
           voltage: numericValue(els.weldVoltage),
           current: numericValue(els.weldCurrent),
           travel_speed: numericValue(els.weldTravelSpeed),
-          wire_feed_speed: numericValue(els.wireFeedSpeed)
+          wire_feed_speed: numericValue(els.wireFeedSpeed),
+          shielding_gas: els.shieldingGas.value,
+          gas_flow: numericValue(els.gasFlow),
+          torch_clearance: numericValue(els.weldingClearance),
+          tcp_standoff: numericValue(els.weldingStandoff),
+          arc_power_kw: Number(byId('arcPower').textContent),
+          heat_input_kj_mm: Number(byId('heatInput').textContent),
+          deposition_rate_kg_h: Number(byId('depositionRate').textContent)
         },
     workpiece: readStock(),
     tcp_from_flange: readValues(tcpPoseInputs),
     program: state.program,
     solved_robot_frames: state.robotFrames,
-    metrics: state.metrics
+    metrics: state.metrics,
+    collision: state.collisionReport
   };
   downloadFile(`KR10_${state.mode}_project.json`, JSON.stringify(payload, null, 2), 'application/json');
   logMessage(`${state.mode === 'welding' ? 'Welding' : 'Machining'} project exported as JSON.`);
@@ -1231,7 +1497,7 @@ async function checkServer() {
 }
 
 function hasSolvedRobot() {
-  return Boolean(window.Plotly && els.realRobotViewer.data && state.figureFrameCount > 0);
+  return Boolean(cadViewer && els.realRobotViewer.data && state.figureFrameCount > 0);
 }
 
 function setInputValues(inputs, values) {
@@ -1247,6 +1513,15 @@ function readValues(inputs) {
 
 function numericValue(input) {
   return Number(input.value);
+}
+
+function lengthToMm(value) {
+  return state.unitMode === 'metric' ? value : value * 25.4;
+}
+
+function formatLengthFromMm(value) {
+  const displayValue = state.unitMode === 'metric' ? value : value / 25.4;
+  return `${formatNumber(displayValue, state.unitMode === 'metric' ? 2 : 3)} ${state.unitMode === 'metric' ? 'mm' : 'in'}`;
 }
 
 function clampInteger(value, minimum, maximum) {
@@ -1288,6 +1563,22 @@ document.querySelectorAll('[data-camera]').forEach((button) => {
   button.addEventListener('click', () => setCamera(button.dataset.camera));
 });
 
+document.querySelectorAll('[data-transform-mode]').forEach((button) => {
+  button.addEventListener('click', () => {
+    document.querySelectorAll('[data-transform-mode]').forEach((candidate) => {
+      candidate.classList.toggle('active', candidate === button);
+    });
+    cadViewer?.setTransformMode(button.dataset.transformMode);
+  });
+});
+
+els.editTarget.addEventListener('change', () => {
+  cadViewer?.selectTarget(els.editTarget.value, false);
+  refreshTransformReadout();
+});
+els.transformSpace.addEventListener('change', applyCadTransformSettings);
+els.transformSnap.addEventListener('change', applyCadTransformSettings);
+
 els.operationMode.addEventListener('change', () => setOperationMode(els.operationMode.value));
 els.material.addEventListener('change', applyMaterialPreset);
 byId('calculate').addEventListener('click', calculate);
@@ -1300,7 +1591,9 @@ els.workpieceFile.addEventListener('change', () => {
     void uploadWorkpiece();
   }
 });
-els.computeRobot.addEventListener('click', computeRobotProgram);
+els.computeRobot.addEventListener('click', () => {
+  void computeRobotProgram();
+});
 byId('resetSimulation').addEventListener('click', resetSimulation);
 els.playPath.addEventListener('click', togglePlayback);
 byId('firstFrame').addEventListener('click', () => {
@@ -1350,15 +1643,32 @@ byId('clearMessages').addEventListener('click', () => {
   input.addEventListener('change', calculateWelding);
 });
 
+[
+  {inputs: workpiecePoseInputs, label: 'Workpiece pose'},
+  {inputs: tcpPoseInputs, label: 'TCP pose'}
+].forEach(({inputs, label}) => {
+  const target = inputs === tcpPoseInputs ? 'tcp' : 'workpiece';
+  inputs.forEach((input) => {
+    input.addEventListener('input', () => {
+      previewCadPoseFromInputs(target);
+      markProgramDirty(`${label} changed. Updating the live simulation...`);
+      scheduleLivePoseCompute(label);
+    });
+    input.addEventListener('change', () => {
+      previewCadPoseFromInputs(target);
+      markProgramDirty(`${label} changed. Updating the live simulation...`);
+      scheduleLivePoseCompute(label, 0);
+    });
+  });
+});
+
 simulationInputs.forEach((input) => {
   input.addEventListener('input', () => markProgramDirty());
   input.addEventListener('change', () => markProgramDirty());
 });
 
 window.addEventListener('resize', () => {
-  if (window.Plotly && els.realRobotViewer.data) {
-    Plotly.Plots.resize(els.realRobotViewer);
-  }
+  cadViewer?.resize();
 });
 
 setOperationMode('machining', false);

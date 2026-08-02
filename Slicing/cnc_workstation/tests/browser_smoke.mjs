@@ -69,7 +69,7 @@ async function waitForWorkstation(send) {
       expression:
         "typeof state !== 'undefined' && " +
         "typeof computeRobotProgram === 'function' && " +
-        "typeof Plotly !== 'undefined'",
+        "typeof CadWorkcellViewer !== 'undefined' && cadViewer !== null",
       returnByValue: true
     });
     if (evaluation.result?.value === true) {
@@ -238,6 +238,68 @@ async function main() {
       throw new Error(`Adapter import smoke test failed: ${JSON.stringify(importedResult)}`);
     }
 
+    const liveImportedBefore = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const trace = document.getElementById('realRobotViewer').data
+          .find((item) => String(item.name).includes('Adapter.stl'));
+        return JSON.stringify({
+          revision: state.programRevision,
+          meshMeanX: trace.x.reduce((sum, value) => sum + value, 0) / trace.x.length,
+          firstJoints: state.robotFrames[0].q_deg
+        });
+      })()`,
+      returnByValue: true
+    });
+    const liveImportedStart = JSON.parse(liveImportedBefore.result.value);
+    await send('Runtime.evaluate', {
+      expression:
+        "document.getElementById('workpieceX').value='960';" +
+        "document.getElementById('workpieceX').dispatchEvent(new Event('input',{bubbles:true}));" +
+        "document.getElementById('workpieceC').value='2';" +
+        "document.getElementById('workpieceC').dispatchEvent(new Event('input',{bubbles:true}));" +
+        "document.getElementById('tcpX').value='305';" +
+        "document.getElementById('tcpX').dispatchEvent(new Event('input',{bubbles:true}));" +
+        "document.getElementById('tcpB').value='-89';" +
+        "document.getElementById('tcpB').dispatchEvent(new Event('change',{bubbles:true}));",
+      awaitPromise: true
+    });
+    await waitForEvaluation(
+      send,
+      "!state.computeInFlight && state.liveComputeTimer === null && !state.dirty && " +
+        "Math.abs(state.workpieceFrame[0] - 960) < 0.001 && Math.abs(state.workpieceFrame[5] - 2) < 0.001 && " +
+        "Math.abs(state.tcpFromFlange[0] - 305) < 0.001 && Math.abs(state.tcpFromFlange[4] + 89) < 0.01",
+      'Imported workpiece and TCP poses did not recompute live.',
+      360
+    );
+    const liveImportedEvaluation = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const trace = document.getElementById('realRobotViewer').data
+          .find((item) => String(item.name).includes('Adapter.stl'));
+        return JSON.stringify({
+          revision: state.programRevision,
+          workpieceFrame: state.workpieceFrame,
+          tcpFromFlange: state.tcpFromFlange,
+          meshMeanX: trace.x.reduce((sum, value) => sum + value, 0) / trace.x.length,
+          firstJoints: state.robotFrames[0].q_deg,
+          maxTcpError: state.metrics.max_tcp_error_mm,
+          status: document.getElementById('robotStatusText').textContent
+        });
+      })()`,
+      returnByValue: true
+    });
+    const liveImportedResult = JSON.parse(liveImportedEvaluation.result.value);
+    if (
+      liveImportedResult.revision <= liveImportedStart.revision ||
+      Math.abs(liveImportedResult.meshMeanX - liveImportedStart.meshMeanX) < 5 ||
+      !liveImportedResult.firstJoints.some(
+        (value, index) => Math.abs(value - liveImportedStart.firstJoints[index]) > 0.1
+      ) ||
+      liveImportedResult.maxTcpError > 0.1 ||
+      !liveImportedResult.status.includes('Robot program ready')
+    ) {
+      throw new Error(`Live imported-pose test failed: ${JSON.stringify(liveImportedResult)}`);
+    }
+
     await send('Runtime.evaluate', {
       expression:
         "document.getElementById('operationMode').value='welding';" +
@@ -262,6 +324,12 @@ async function main() {
         machiningPanels: document.querySelectorAll('[data-mode-panel="machining"]:not([hidden])').length,
         weldingPanels: document.querySelectorAll('[data-mode-panel="welding"]:not([hidden])').length,
         heatInput: Number(document.getElementById('heatInput').textContent),
+        collisionStatus: state.metrics?.collision_status,
+        minimumToolClearance: state.metrics?.minimum_tool_clearance_mm,
+        collisionCheckedFrames: state.metrics?.collision_checked_frames,
+        requestedClearance: Number(document.getElementById('weldingClearance').value),
+        standoff: Number(document.getElementById('weldingStandoff').value),
+        clearanceMetric: document.getElementById('metricToolClearance').textContent,
         tcpPose: readValues(tcpPoseInputs),
         frameOriginRows: document.querySelectorAll('#frameOriginsBody tr').length,
         scrollX: window.scrollX
@@ -278,6 +346,11 @@ async function main() {
       weldingResult.machiningPanels !== 0 ||
       weldingResult.weldingPanels !== 2 ||
       weldingResult.heatInput <= 0 ||
+      weldingResult.collisionStatus !== 'clear' ||
+      weldingResult.minimumToolClearance < weldingResult.requestedClearance ||
+      weldingResult.collisionCheckedFrames < 1 ||
+      weldingResult.standoff <= 0 ||
+      !weldingResult.clearanceMetric.includes('mm') ||
       weldingResult.tcpPose.length !== 6 ||
       weldingResult.frameOriginRows !== 4 ||
       weldingResult.scrollX !== 0
@@ -320,7 +393,12 @@ async function main() {
     const mobileScreenshotPath = path.join(os.tmpdir(), 'cnc_workstation_mobile.png');
     fs.writeFileSync(mobileScreenshotPath, Buffer.from(mobileScreenshot.data, 'base64'));
 
-    console.log(JSON.stringify({machining: result, imported: importedResult, welding: weldingResult}));
+    console.log(JSON.stringify({
+      machining: result,
+      imported: importedResult,
+      liveImported: liveImportedResult,
+      welding: weldingResult
+    }));
     console.log(`SCREENSHOT=${screenshotPath}`);
     console.log(`MOBILE_SCREENSHOT=${mobileScreenshotPath}`);
     socket.close();
