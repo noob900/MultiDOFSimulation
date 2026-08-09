@@ -194,7 +194,7 @@ async function main() {
     });
     await waitForEvaluation(
       send,
-      "state.workpieceFilename === 'Adapter.stl' && state.dirty === false && state.robotFrames.length > 1",
+      "state.workpieceFilename === 'Adapter.stl' && state.dirty === false && state.robotFrames.length === 12",
       'Adapter STL did not finish importing and computing.'
     );
     const importedEvaluation = await send('Runtime.evaluate', {
@@ -224,7 +224,7 @@ async function main() {
     if (
       importedResult.filename !== 'Adapter.stl' ||
       !importedResult.assetId ||
-      importedResult.robotFrames < 2 ||
+      importedResult.robotFrames !== 12 ||
       importedResult.workpieceTrace !== true ||
       importedResult.machiningTool !== true ||
       importedResult.stockSize[0] <= 38 ||

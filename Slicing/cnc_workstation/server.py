@@ -67,6 +67,7 @@ WELDING_YAW_CANDIDATES_DEG = (
 )
 AUTO_OPEN_BROWSER = os.environ.get("CNC_AUTO_OPEN_BROWSER", "1") not in {"0", "false", "False"}
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_WORKPIECE_TRIANGLES = 120_000
 SUPPORTED_WORKPIECE_EXTENSIONS = {".step", ".stp", ".stl"}
 
 
@@ -193,7 +194,7 @@ class WorkpieceStore:
         self.lock = threading.Lock()
 
     def import_file(self, filename: str, data: bytes) -> WorkpieceMesh:
-        safe_name = Path(filename).name
+        safe_name = Path(filename).name.strip()
         extension = Path(safe_name).suffix.lower()
         if extension not in SUPPORTED_WORKPIECE_EXTENSIONS:
             raise ValueError("Workpiece must be a STEP, STP, or STL file.")
@@ -228,24 +229,145 @@ class WorkpieceStore:
 
     def tessellate(self, path: Path, extension: str) -> tuple[np.ndarray, np.ndarray]:
         if extension == ".stl":
-            import trimesh
-
-            mesh = trimesh.load(path, force="mesh")
-            vertices = np.asarray(mesh.vertices, dtype=float)
-            faces = np.asarray(mesh.faces, dtype=int)
+            vertices, faces = self.tessellate_stl(path)
         else:
-            import cadquery as cq
+            vertices, faces = self.tessellate_step(path)
+        return self.validate_mesh(vertices, faces)
 
-            shape = cq.importers.importStep(str(path)).val()
-            vectors, triangles = shape.tessellate(0.35)
-            vertices = np.asarray([vector.toTuple() for vector in vectors], dtype=float)
-            faces = np.asarray(triangles, dtype=int)
+    def tessellate_stl(self, path: Path) -> tuple[np.ndarray, np.ndarray]:
+        import trimesh
+
+        try:
+            mesh = trimesh.load(path, force="mesh", process=False)
+        except Exception as exc:
+            raise ValueError(f"STL could not be read: {exc}") from exc
+        if not isinstance(mesh, trimesh.Trimesh):
+            raise ValueError("STL contains no mesh geometry.")
+        return np.asarray(mesh.vertices, dtype=float), np.asarray(mesh.faces, dtype=int)
+
+    def tessellate_step(self, path: Path) -> tuple[np.ndarray, np.ndarray]:
+        try:
+            from OCP.BRep import BRep_Tool
+            from OCP.BRepMesh import BRepMesh_IncrementalMesh
+            from OCP.IFSelect import IFSelect_RetDone
+            from OCP.STEPControl import STEPControl_Reader
+            from OCP.TopAbs import TopAbs_Orientation, TopAbs_ShapeEnum
+            from OCP.TopExp import TopExp_Explorer
+            from OCP.TopLoc import TopLoc_Location
+            from OCP.TopoDS import TopoDS
+        except ImportError as exc:
+            raise ValueError(
+                "STEP support is unavailable. Install the dependencies from requirements.txt."
+            ) from exc
+
+        try:
+            reader = STEPControl_Reader()
+            if reader.ReadFile(str(path)) != IFSelect_RetDone:
+                raise ValueError("OpenCascade rejected the STEP file.")
+            for root_index in range(1, reader.NbRootsForTransfer() + 1):
+                reader.TransferRoot(root_index)
+            shape = reader.OneShape()
+        except Exception as exc:
+            raise ValueError(f"STEP could not be read: {exc}") from exc
+        if shape.IsNull():
+            raise ValueError("STEP contains no solid or surface geometry.")
+
+        vertices: list[tuple[float, float, float]] = []
+        faces: list[tuple[int, int, int]] = []
+        try:
+            mesher = BRepMesh_IncrementalMesh(shape, 0.35, True, 0.1)
+            mesher.Perform()
+            explorer = TopExp_Explorer(shape, TopAbs_ShapeEnum.TopAbs_FACE)
+            while explorer.More():
+                face = TopoDS.Face_s(explorer.Current())
+                location = TopLoc_Location()
+                triangulation = BRep_Tool.Triangulation_s(face, location)
+                explorer.Next()
+                if triangulation is None or triangulation.NbNodes() == 0:
+                    continue
+                transformation = location.Transformation()
+                vertex_offset = len(vertices)
+                vertices.extend(
+                    (
+                        transformed.X(),
+                        transformed.Y(),
+                        transformed.Z(),
+                    )
+                    for transformed in (
+                        triangulation.Node(index).Transformed(transformation)
+                        for index in range(1, triangulation.NbNodes() + 1)
+                    )
+                )
+                reverse = (
+                    face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
+                )
+                for triangle in triangulation.Triangles():
+                    first = triangle.Value(1) + vertex_offset - 1
+                    second = triangle.Value(2) + vertex_offset - 1
+                    third = triangle.Value(3) + vertex_offset - 1
+                    faces.append(
+                        (first, third, second) if reverse else (first, second, third)
+                    )
+        except Exception as exc:
+            raise ValueError(f"STEP tessellation failed: {exc}") from exc
+        if not vertices or not faces:
+            raise ValueError("STEP contains no tessellatable faces.")
+        return np.asarray(vertices, dtype=float), np.asarray(faces, dtype=int)
+
+    def validate_mesh(
+        self,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        vertices = np.asarray(vertices, dtype=float)
+        faces = np.asarray(faces, dtype=int)
         if vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices):
             raise ValueError("The workpiece contains no tessellated vertices.")
         if faces.ndim != 2 or faces.shape[1] != 3 or not len(faces):
             raise ValueError("The workpiece contains no triangular faces.")
-        if len(faces) > 120_000:
-            raise ValueError("The workpiece is too detailed; upload a model below 120,000 triangles.")
+        if not np.all(np.isfinite(vertices)):
+            raise ValueError("The workpiece contains invalid or non-finite coordinates.")
+        if np.any(faces < 0) or np.any(faces >= len(vertices)):
+            raise ValueError("The workpiece contains invalid triangle indices.")
+
+        # STL and OpenCascade tessellation commonly repeat the same vertex for
+        # each adjacent face. Weld those copies so closed solids remain
+        # watertight and signed collision distances can distinguish inside from
+        # outside the workpiece.
+        import trimesh
+
+        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+        mesh.merge_vertices(merge_tex=True, merge_norm=True)
+        vertices = np.asarray(mesh.vertices, dtype=float)
+        faces = np.asarray(mesh.faces, dtype=int)
+
+        distinct_indices = (
+            (faces[:, 0] != faces[:, 1])
+            & (faces[:, 1] != faces[:, 2])
+            & (faces[:, 2] != faces[:, 0])
+        )
+        triangle_vertices = vertices[faces]
+        double_areas = np.linalg.norm(
+            np.cross(
+                triangle_vertices[:, 1] - triangle_vertices[:, 0],
+                triangle_vertices[:, 2] - triangle_vertices[:, 0],
+            ),
+            axis=1,
+        )
+        scale = max(float(np.ptp(vertices, axis=0).max()), 1.0)
+        valid_faces = distinct_indices & (double_areas > scale * scale * 1e-14)
+        faces = faces[valid_faces]
+        if not len(faces):
+            raise ValueError("The workpiece contains only degenerate triangles.")
+        if len(faces) > MAX_WORKPIECE_TRIANGLES:
+            raise ValueError(
+                "The workpiece is too detailed; upload a model below "
+                f"{MAX_WORKPIECE_TRIANGLES:,} triangles."
+            )
+
+        used_vertices, inverse = np.unique(faces.reshape(-1), return_inverse=True)
+        vertices = vertices[used_vertices]
+        faces = inverse.reshape((-1, 3))
         return vertices, faces
 
     def get(self, asset_id: str | None) -> WorkpieceMesh | None:
@@ -326,6 +448,11 @@ class CadToolpathPlanner:
         welding_clearance_mm: float = DEFAULT_WELDING_CLEARANCE_MM,
         welding_standoff_mm: float = DEFAULT_WELDING_STANDOFF_MM,
     ) -> tuple[list[list[float]], list[str], dict | None]:
+        tool_diameter_mm = float(tool_diameter_mm)
+        if mode != "welding" and (
+            not np.isfinite(tool_diameter_mm) or tool_diameter_mm <= 0.0
+        ):
+            raise ValueError("Tool diameter must be greater than zero.")
         point_count = int(np.clip(point_count, 8, 1000))
         if mode == "welding":
             point_count = max(32, point_count)
@@ -676,15 +803,60 @@ class CadToolpathPlanner:
 
     def surface_raster(self, count: int, passes: int) -> list[tuple[np.ndarray, np.ndarray]]:
         passes = max(2, min(passes, count // 2))
-        per_pass = max(2, int(np.ceil(count / passes)))
-        y_values = np.linspace(self.minimum[1], self.maximum[1], passes)
-        xy = []
+        requested_per_pass = max(2, int(np.ceil(count / passes)))
+
+        # Sample cell centers instead of the exact bounding-box edges. Edge rays
+        # are numerically fragile and all miss rounded models when only a few
+        # rows are requested. Oversampling X also lets circular and concave
+        # footprints still return the requested number of usable surface poses.
+        candidate_per_pass = max(16, requested_per_pass * 4)
+        x_step = self.extents[0] / candidate_per_pass
+        y_step = self.extents[1] / passes
+        base_x_values = self.minimum[0] + (
+            np.arange(candidate_per_pass, dtype=float) + 0.5
+        ) * x_step
+        y_values = self.minimum[1] + (
+            np.arange(passes, dtype=float) + 0.5
+        ) * y_step
+        xy: list[tuple[float, float]] = []
         for row, y_value in enumerate(y_values):
-            x_values = np.linspace(self.minimum[0], self.maximum[0], per_pass)
+            x_values = base_x_values
             if row % 2:
                 x_values = x_values[::-1]
             xy.extend((x_value, y_value) for x_value in x_values)
-        return self.project_top(np.asarray(xy[:count], dtype=float))
+        samples = self.project_top(np.asarray(xy, dtype=float))
+
+        if len(samples) < count:
+            samples = self.denser_surface_raster(samples, count, passes)
+        if len(samples) <= count:
+            return samples
+        indices = np.linspace(0, len(samples) - 1, count, dtype=int)
+        return [samples[int(index)] for index in indices]
+
+    def denser_surface_raster(
+        self,
+        current: list[tuple[np.ndarray, np.ndarray]],
+        count: int,
+        passes: int,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        dense_rows = max(16, passes * 4)
+        dense_columns = max(16, int(np.ceil(count / dense_rows)) * 8)
+        x_step = self.extents[0] / dense_columns
+        y_step = self.extents[1] / dense_rows
+        base_x_values = self.minimum[0] + (
+            np.arange(dense_columns, dtype=float) + 0.5
+        ) * x_step
+        y_values = self.minimum[1] + (
+            np.arange(dense_rows, dtype=float) + 0.5
+        ) * y_step
+        xy: list[tuple[float, float]] = []
+        for row, y_value in enumerate(y_values):
+            x_values = base_x_values if row % 2 == 0 else base_x_values[::-1]
+            xy.extend((x_value, y_value) for x_value in x_values)
+        dense_samples = self.project_top(np.asarray(xy, dtype=float))
+        if len(dense_samples) > len(current):
+            return dense_samples
+        return current
 
     def drilling_cycle(self, grid_size: int, diameter: float) -> list[tuple[np.ndarray, np.ndarray]]:
         grid_size = int(np.clip(grid_size, 2, 6))
@@ -1506,7 +1678,11 @@ class Handler(BaseHTTPRequestHandler):
             operation = str(payload.get("operation", "carving_3d"))
             point_count = int(payload.get("pointCount", 120))
             passes = int(payload.get("passes", 8))
-            tool_diameter = float(payload.get("toolDiameterMm", 6.0))
+            tool_diameter = (
+                1.0
+                if mode == "welding"
+                else float(payload.get("toolDiameterMm", 6.0))
+            )
             welding_clearance = float(
                 payload.get("weldingClearanceMm", DEFAULT_WELDING_CLEARANCE_MM)
             )

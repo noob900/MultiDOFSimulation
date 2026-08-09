@@ -48,7 +48,7 @@ default flange-to-TCP transform, workcell labels, cycle data, and export name.
 ## Workpiece Import
 
 Use **Workpiece Setup** to import `.step`, `.stp`, or `.stl` geometry. STEP
-files are tessellated locally with CadQuery/OpenCascade. The uploaded model is
+files are tessellated locally with the OpenCascade bindings. The uploaded model is
 centered at its bounding-box center and stored only for the current server
 session.
 

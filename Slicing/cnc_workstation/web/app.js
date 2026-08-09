@@ -71,6 +71,7 @@ const state = {
   playing: false,
   animationRequestId: 0,
   programRevision: 0,
+  uploadInFlight: false,
   computeInFlight: false,
   liveComputeTimer: null,
   liveComputePending: false,
@@ -170,6 +171,21 @@ let resolveCadViewerReady;
 const cadViewerReady = new Promise((resolve) => {
   resolveCadViewerReady = resolve;
 });
+
+function waitForCadViewer(timeoutMs = 10000) {
+  if (cadViewer) {
+    return Promise.resolve(cadViewer);
+  }
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      reject(new Error('The CAD viewer did not initialize. Reload the page and try again.'));
+    }, timeoutMs);
+    cadViewerReady.then((viewer) => {
+      window.clearTimeout(timeout);
+      resolve(viewer);
+    });
+  });
+}
 
 function initializeCadViewer() {
   if (cadViewer || !window.CadWorkcellViewer) {
@@ -485,7 +501,12 @@ async function generateCadProgram() {
     throw new Error('Workpiece XYZABC must contain six valid values.');
   }
   const diameter = numericValue(els.toolDiameter);
-  const toolDiameterMm = state.unitMode === 'metric' ? diameter : diameter * 25.4;
+  if (state.mode === 'machining' && (!Number.isFinite(diameter) || diameter <= 0)) {
+    throw new Error('Tool diameter must be greater than zero.');
+  }
+  const toolDiameterMm = state.mode === 'welding'
+    ? 1.0
+    : state.unitMode === 'metric' ? diameter : diameter * 25.4;
   const weldingClearanceMm = lengthToMm(numericValue(els.weldingClearance));
   const weldingStandoffMm = lengthToMm(numericValue(els.weldingStandoff));
   const response = await fetch('/generate-cad-toolpath', {
@@ -870,6 +891,10 @@ function cartesianTravel(poses) {
 }
 
 async function computeRobotProgram({liveUpdate = false} = {}) {
+  if (state.uploadInFlight) {
+    setRobotStatus('Wait for the workpiece import to finish before computing.', 'warning');
+    return false;
+  }
   if (state.computeInFlight) {
     state.liveComputePending = true;
     return false;
@@ -877,7 +902,7 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
   if (!liveUpdate) {
     cancelScheduledLiveCompute();
   }
-  if (!generateProgram()) {
+  if (!state.workpieceAssetId && !generateProgram()) {
     return false;
   }
   if (window.location.protocol === 'file:') {
@@ -969,8 +994,8 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
     }
     return true;
   } catch (error) {
-    setRobotStatus(`IK failed: ${error.message}`, 'error');
-    logMessage(`IK failed: ${error.message}`, 'error');
+    setRobotStatus(`Compute failed: ${error.message}`, 'error');
+    logMessage(`Compute failed: ${error.message}`, 'error');
     return false;
   } finally {
     state.computeInFlight = false;
@@ -1004,13 +1029,25 @@ function readStock() {
 }
 
 async function uploadWorkpiece() {
+  if (state.uploadInFlight) {
+    return false;
+  }
   const file = els.workpieceFile.files[0];
   if (!file) {
     setRobotStatus('Choose a STEP, STP, or STL workpiece file first.', 'warning');
-    return;
+    return false;
   }
+  const extension = file.name.toLowerCase().match(/\.[^.]+$/)?.[0];
+  if (!['.step', '.stp', '.stl'].includes(extension)) {
+    setRobotStatus('Choose a STEP, STP, or STL workpiece file.', 'error');
+    return false;
+  }
+  state.uploadInFlight = true;
   els.uploadWorkpiece.disabled = true;
+  els.workpieceFile.disabled = true;
+  els.computeRobot.disabled = true;
   els.workpieceStatus.textContent = `Importing ${file.name}...`;
+  let imported = false;
   try {
     const response = await fetch(`/upload-workpiece?filename=${encodeURIComponent(file.name)}`, {
       method: 'POST',
@@ -1033,14 +1070,21 @@ async function uploadWorkpiece() {
       `${payload.filename} | ${payload.triangles.toLocaleString()} triangles | ${payload.vertices.toLocaleString()} vertices`;
     logMessage(`Imported ${payload.filename} (${payload.triangles.toLocaleString()} triangles).`);
     markProgramDirty('Workpiece imported. Compute to place it in the robot cell.');
-    await computeRobotProgram();
+    imported = true;
   } catch (error) {
     els.workpieceStatus.textContent = 'Import failed';
     setRobotStatus(`Workpiece import failed: ${error.message}`, 'error');
     logMessage(`Workpiece import failed: ${error.message}`, 'error');
   } finally {
+    state.uploadInFlight = false;
     els.uploadWorkpiece.disabled = false;
+    els.workpieceFile.disabled = false;
+    els.computeRobot.disabled = state.computeInFlight;
   }
+  if (imported) {
+    return computeRobotProgram();
+  }
+  return false;
 }
 
 async function renderRobotFigure(figure) {
@@ -1048,7 +1092,7 @@ async function renderRobotFigure(figure) {
     throw new Error('Robot server returned no 3D figure.');
   }
   state.animationRequestId += 1;
-  const viewer = await cadViewerReady;
+  const viewer = await waitForCadViewer();
   viewer.setFigure(figure, cadViewerContext(0));
   viewer.selectTarget(els.editTarget.value, false);
   applyCadTransformSettings();
@@ -1353,7 +1397,7 @@ function setRobotStatus(message, type) {
 }
 
 function setComputeLoading(loading) {
-  els.computeRobot.disabled = loading;
+  els.computeRobot.disabled = loading || state.uploadInFlight;
   els.computeRobot.classList.toggle('is-loading', loading);
   byId('computeText').textContent = loading
     ? 'Computing...'
