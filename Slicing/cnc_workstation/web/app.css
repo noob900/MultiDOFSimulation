@@ -323,6 +323,15 @@ button:focus-visible {
   background: var(--accent-dark);
 }
 
+.button.primary.cancel-compute {
+  border-color: #a23a32;
+  background: #b9463c;
+}
+
+.button.primary.cancel-compute:hover:not(:disabled) {
+  background: #9f352d;
+}
+
 .button.danger {
   color: var(--red);
 }

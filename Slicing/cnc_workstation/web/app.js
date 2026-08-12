@@ -54,6 +54,11 @@ const defaults = {
   }
 };
 
+const COMPUTE_STAGE_TIMEOUT_MS = Object.freeze({
+  cadToolpath: 60_000,
+  robotIk: 60_000
+});
+
 const state = {
   mode: 'machining',
   unitMode: 'metric',
@@ -79,6 +84,7 @@ const state = {
   programRevision: 0,
   uploadInFlight: false,
   computeInFlight: false,
+  activeCompute: null,
   liveComputeTimer: null,
   liveComputePending: false,
   liveUpdateLabel: 'Pose',
@@ -263,7 +269,9 @@ function setOperationMode(mode, resetTool = true) {
   byId('tcpToolStatus').textContent = welding
     ? 'Fronius wire-tip TCP; nozzle leans 60 deg toward TCP +X'
     : 'Machining cutter tip TCP';
-  byId('computeText').textContent = welding ? 'Compute Welding Program' : 'Compute Machining Program';
+  if (!state.computeInFlight) {
+    byId('computeText').textContent = welding ? 'Compute Welding Program' : 'Compute Machining Program';
+  }
   setPathOptions(mode);
   applyWeldEdgesToViewer();
   updateWeldEdgeUi();
@@ -689,7 +697,7 @@ function generateProgram() {
   return true;
 }
 
-async function generateCadProgram() {
+async function generateCadProgram(computeRun = null) {
   if (!state.workpieceAssetId) {
     return;
   }
@@ -709,24 +717,31 @@ async function generateCadProgram() {
     : state.unitMode === 'metric' ? diameter : diameter * 25.4;
   const weldingClearanceMm = lengthToMm(numericValue(els.weldingClearance));
   const weldingStandoffMm = lengthToMm(numericValue(els.weldingStandoff));
-  const response = await fetch('/generate-cad-toolpath', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      assetId: state.workpieceAssetId,
-      mode: state.mode,
-      operation: els.pathType.value,
-      pointCount: clampInteger(numericValue(els.pathPoints), 8, 1000),
-      passes: clampInteger(numericValue(els.pathPasses), 1, 30),
-      toolDiameterMm,
-      weldingClearanceMm,
-      weldingStandoffMm,
-      weldEdgeId: state.selectedWeldEdgeId,
-      reverseWeldEdge: state.reverseWeldEdge,
-      autoToolSelection: els.autoToolSelection.checked
-    })
-  });
-  const payload = await response.json();
+  const {response, payload} = await fetchJsonWithDeadline(
+    '/generate-cad-toolpath',
+    {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        assetId: state.workpieceAssetId,
+        mode: state.mode,
+        operation: els.pathType.value,
+        pointCount: clampInteger(numericValue(els.pathPoints), 8, 1000),
+        passes: clampInteger(numericValue(els.pathPasses), 1, 30),
+        toolDiameterMm,
+        weldingClearanceMm,
+        weldingStandoffMm,
+        weldEdgeId: state.selectedWeldEdgeId,
+        reverseWeldEdge: state.reverseWeldEdge,
+        autoToolSelection: els.autoToolSelection.checked
+      })
+    },
+    {
+      controller: computeRun?.controller || new AbortController(),
+      timeoutMs: COMPUTE_STAGE_TIMEOUT_MS.cadToolpath,
+      stageLabel: 'CAD toolpath generation'
+    }
+  );
   if (!response.ok || !payload.ok) {
     throw new Error(payload.error || 'CAD toolpath generation failed.');
   }
@@ -985,6 +1000,7 @@ function handleCadTransform({target, pose, phase}) {
   if (phase === 'start') {
     cancelScheduledLiveCompute();
     state.liveComputePending = false;
+    cancelActiveCompute(`${label} changed; the previous compute was cancelled.`, 'stale');
     state.programRevision += 1;
     state.dirty = true;
     state.collisionReport = null;
@@ -1092,13 +1108,98 @@ function cartesianTravel(poses) {
   return travel;
 }
 
+function stopComputeStageStatus(run) {
+  if (run?.statusTimer) {
+    window.clearInterval(run.statusTimer);
+    run.statusTimer = null;
+  }
+}
+
+function beginComputeStage(run, label, step, totalSteps, timeoutMs) {
+  stopComputeStageStatus(run);
+  run.stageLabel = label;
+  run.stageStartedAt = performance.now();
+  const refreshStatus = () => {
+    if (state.activeCompute !== run || run.controller.signal.aborted) {
+      stopComputeStageStatus(run);
+      return;
+    }
+    const elapsedSeconds = Math.max(0, Math.floor((performance.now() - run.stageStartedAt) / 1000));
+    const timeoutSeconds = Math.round(timeoutMs / 1000);
+    setRobotStatus(
+      `${label} | step ${step}/${totalSteps} | ${elapsedSeconds}s elapsed (limit ${timeoutSeconds}s)`,
+      'working'
+    );
+  };
+  refreshStatus();
+  run.statusTimer = window.setInterval(refreshStatus, 5000);
+}
+
+function timeoutErrorForStage(label, timeoutMs) {
+  const error = new Error(
+    `${label} timed out after ${Math.round(timeoutMs / 1000)} seconds. ` +
+    'Reduce Path Points or try the compute again.'
+  );
+  error.name = 'TimeoutError';
+  return error;
+}
+
+async function fetchJsonWithDeadline(
+  url,
+  options,
+  {controller = new AbortController(), timeoutMs, stageLabel}
+) {
+  let timeoutError = null;
+  const timeoutId = window.setTimeout(() => {
+    timeoutError = timeoutErrorForStage(stageLabel, timeoutMs);
+    controller.abort();
+  }, timeoutMs);
+  try {
+    const response = await fetch(url, {...options, signal: controller.signal});
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (_error) {
+      throw new Error(`${stageLabel} returned an invalid server response.`);
+    }
+    return {response, payload};
+  } catch (error) {
+    if (timeoutError) {
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
+
+function cancelActiveCompute(message = 'Compute cancelled.', kind = 'user') {
+  const run = state.activeCompute;
+  if (!run || run.controller.signal.aborted) {
+    return false;
+  }
+  run.abortKind = kind;
+  run.abortMessage = message;
+  stopComputeStageStatus(run);
+  if (kind === 'user') {
+    cancelScheduledLiveCompute();
+    state.liveComputePending = false;
+    setRobotStatus(message, 'warning');
+    logMessage(message, 'warning');
+  }
+  run.controller.abort();
+  return true;
+}
+
 async function computeRobotProgram({liveUpdate = false} = {}) {
   if (state.uploadInFlight) {
     setRobotStatus('Wait for the workpiece import to finish before computing.', 'warning');
     return false;
   }
   if (state.computeInFlight) {
-    state.liveComputePending = true;
+    if (liveUpdate) {
+      state.liveComputePending = true;
+    }
     return false;
   }
   if (state.mode === 'welding' && els.pathType.value === 'seam_edge' && !selectedWeldEdge()) {
@@ -1118,39 +1219,68 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
   }
 
   const computeRevision = state.programRevision;
+  const computeRun = {
+    controller: new AbortController(),
+    abortKind: null,
+    abortMessage: '',
+    statusTimer: null,
+    stageLabel: '',
+    stageStartedAt: performance.now()
+  };
   state.computeInFlight = true;
+  state.activeCompute = computeRun;
   stopPlayback(false);
   setComputeLoading(true);
 
   try {
+    const totalStages = state.workpieceAssetId ? 2 : 1;
     if (state.workpieceAssetId) {
-      setRobotStatus('Generating a geometry-driven toolpath from the imported workpiece...', 'working');
-      await generateCadProgram();
+      beginComputeStage(
+        computeRun,
+        'Generating the geometry-driven toolpath',
+        1,
+        totalStages,
+        COMPUTE_STAGE_TIMEOUT_MS.cadToolpath
+      );
+      await generateCadProgram(computeRun);
     }
     if (computeRevision !== state.programRevision) {
       return false;
     }
-    setRobotStatus(`Solving ${state.mode} IK for ${state.program.length} programmed poses...`, 'working');
+    beginComputeStage(
+      computeRun,
+      `Solving ${state.mode} IK for ${state.program.length} programmed poses`,
+      totalStages,
+      totalStages,
+      COMPUTE_STAGE_TIMEOUT_MS.robotIk
+    );
     logMessage(`${state.mode === 'welding' ? 'Welding' : 'Machining'} IK solve started for ${state.program.length} poses.`);
     const tcpPose = readValues(tcpPoseInputs);
     if (!tcpPose) {
       throw new Error('Flange-to-TCP pose must contain six valid XYZABC values.');
     }
-    const response = await fetch('/solve-robot-ik', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        unitMode: state.unitMode,
-        mode: state.mode,
-        poses: state.program.map((frame) => frame.pose),
-        feedRate: activeTravelRate(),
-        stock: readStock(),
-        tcpPose,
-        useProgramOrientation: state.surfaceFollowing,
-        weldingClearanceMm: lengthToMm(numericValue(els.weldingClearance))
-      })
-    });
-    const payload = await response.json();
+    const {response, payload} = await fetchJsonWithDeadline(
+      '/solve-robot-ik',
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          unitMode: state.unitMode,
+          mode: state.mode,
+          poses: state.program.map((frame) => frame.pose),
+          feedRate: activeTravelRate(),
+          stock: readStock(),
+          tcpPose,
+          useProgramOrientation: state.surfaceFollowing,
+          weldingClearanceMm: lengthToMm(numericValue(els.weldingClearance))
+        })
+      },
+      {
+        controller: computeRun.controller,
+        timeoutMs: COMPUTE_STAGE_TIMEOUT_MS.robotIk,
+        stageLabel: 'Robot IK solve'
+      }
+    );
     if (!response.ok || !payload.ok) {
       throw new Error(payload.error || 'Robot IK solve failed.');
     }
@@ -1200,15 +1330,25 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
     }
     return true;
   } catch (error) {
+    if (computeRun.controller.signal.aborted && error.name !== 'TimeoutError') {
+      if (computeRun.abortKind === 'user') {
+        setRobotStatus(computeRun.abortMessage || 'Compute cancelled.', 'warning');
+      }
+      return false;
+    }
     setRobotStatus(`Compute failed: ${error.message}`, 'error');
     logMessage(`Compute failed: ${error.message}`, 'error');
     return false;
   } finally {
-    state.computeInFlight = false;
-    setComputeLoading(false);
-    if (state.liveComputePending) {
-      state.liveComputePending = false;
-      scheduleLivePoseCompute(state.liveUpdateLabel, 0);
+    stopComputeStageStatus(computeRun);
+    if (state.activeCompute === computeRun) {
+      state.activeCompute = null;
+      state.computeInFlight = false;
+      setComputeLoading(false);
+      if (state.liveComputePending && computeRun.abortKind !== 'user') {
+        state.liveComputePending = false;
+        scheduleLivePoseCompute(state.liveUpdateLabel, 0);
+      }
     }
   }
 }
@@ -1248,6 +1388,11 @@ async function uploadWorkpiece() {
     setRobotStatus('Choose a STEP, STP, or STL workpiece file.', 'error');
     return false;
   }
+  cancelScheduledLiveCompute();
+  state.liveComputePending = false;
+  cancelActiveCompute('A new workpiece import replaced the previous compute.', 'stale');
+  state.programRevision += 1;
+  state.dirty = true;
   state.uploadInFlight = true;
   els.uploadWorkpiece.disabled = true;
   els.workpieceFile.disabled = true;
@@ -1295,11 +1440,16 @@ async function uploadWorkpiece() {
       `Imported ${payload.filename} (${payload.triangles.toLocaleString()} triangles, ` +
       `${state.weldEdges.length.toLocaleString()} selectable weld edges).`
     );
-    markProgramDirty('Workpiece imported. Compute to place it in the robot cell.');
+    markProgramDirty('Workpiece imported. Verify the setup, then press Compute.');
     if (payload.previewFigure) {
       state.robotFrames = [];
       state.figureFrameCount = 0;
       state.playIndex = 0;
+      state.metrics = null;
+      resetMetrics();
+      setJointValues([]);
+      els.programBody.replaceChildren();
+      byId('frameOriginsBody').replaceChildren();
       await renderRobotFigure(payload.previewFigure);
       configureTimeline();
     } else {
@@ -1318,7 +1468,11 @@ async function uploadWorkpiece() {
     els.computeRobot.disabled = state.computeInFlight;
   }
   if (imported) {
-    return computeRobotProgram();
+    const setupMessage = state.mode === 'welding' && state.weldEdges.length
+      ? 'Workpiece imported. Select a welding strategy or edge, verify the setup, then press Compute.'
+      : 'Workpiece imported. Verify the setup, then press Compute.';
+    setRobotStatus(setupMessage, 'warning');
+    return true;
   }
   return false;
 }
@@ -1581,6 +1735,7 @@ function scheduleLivePoseCompute(label, delay = 650) {
 }
 
 function markProgramDirty(message = 'Program changed. Press Compute to update IK and simulation.') {
+  cancelActiveCompute(message, 'stale');
   state.programRevision += 1;
   const validProgram = generateProgram();
   state.collisionReport = null;
@@ -1594,6 +1749,7 @@ function markProgramDirty(message = 'Program changed. Press Compute to update IK
 function resetSimulation() {
   cancelScheduledLiveCompute();
   state.liveComputePending = false;
+  cancelActiveCompute('Simulation reset; the previous compute was cancelled.', 'stale');
   state.programRevision += 1;
   const preset = defaults[state.unitMode];
   els.pathType.value = state.mode === 'welding' ? 'seam_line' : 'carving_3d';
@@ -1646,10 +1802,14 @@ function setRobotStatus(message, type) {
 }
 
 function setComputeLoading(loading) {
-  els.computeRobot.disabled = loading || state.uploadInFlight;
+  els.computeRobot.disabled = state.uploadInFlight;
   els.computeRobot.classList.toggle('is-loading', loading);
+  els.computeRobot.classList.toggle('cancel-compute', loading);
+  els.computeRobot.setAttribute('aria-label', loading
+    ? 'Cancel the active robot program computation'
+    : `Compute ${state.mode} robot program`);
   byId('computeText').textContent = loading
-    ? 'Computing...'
+    ? 'Cancel Compute'
     : `Compute ${state.mode === 'welding' ? 'Welding' : 'Machining'} Program`;
 }
 
@@ -1913,6 +2073,10 @@ els.workpieceFile.addEventListener('change', () => {
   }
 });
 els.computeRobot.addEventListener('click', () => {
+  if (state.computeInFlight) {
+    cancelActiveCompute('Compute cancelled. Adjust the setup and press Compute to try again.', 'user');
+    return;
+  }
   void computeRobotProgram();
 });
 byId('resetSimulation').addEventListener('click', resetSimulation);

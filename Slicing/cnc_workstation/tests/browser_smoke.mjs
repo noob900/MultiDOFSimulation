@@ -177,6 +177,101 @@ async function main() {
       throw new Error(`Browser smoke test failed: ${JSON.stringify(result)}`);
     }
 
+    const cancelEvaluation = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        const originalFetch = window.fetch;
+        let sawAbortSignal = false;
+        let requestAborted = false;
+        window.fetch = (url, options = {}) => {
+          if (url !== '/solve-robot-ik') {
+            return originalFetch(url, options);
+          }
+          sawAbortSignal = options.signal instanceof AbortSignal;
+          return new Promise((_resolve, reject) => {
+            const rejectAbort = () => {
+              requestAborted = true;
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            };
+            if (options.signal?.aborted) {
+              rejectAbort();
+            } else {
+              options.signal?.addEventListener('abort', rejectAbort, {once: true});
+            }
+          });
+        };
+        try {
+          const computePromise = computeRobotProgram();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          const duringCompute = {
+            inFlight: state.computeInFlight,
+            label: document.getElementById('computeText').textContent,
+            status: document.getElementById('robotStatusText').textContent,
+            disabled: document.getElementById('computeRobot').disabled,
+            cancelClass: document.getElementById('computeRobot').classList.contains('cancel-compute')
+          };
+          document.getElementById('computeRobot').click();
+          const computeResult = await computePromise;
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          let timeoutName = '';
+          let timeoutMessage = '';
+          try {
+            await fetchJsonWithDeadline(
+              '/solve-robot-ik',
+              {method: 'POST'},
+              {
+                controller: new AbortController(),
+                timeoutMs: 20,
+                stageLabel: 'Test compute stage'
+              }
+            );
+          } catch (error) {
+            timeoutName = error.name;
+            timeoutMessage = error.message;
+          }
+          return JSON.stringify({
+            sawAbortSignal,
+            requestAborted,
+            computeResult,
+            timeoutName,
+            timeoutMessage,
+            duringCompute,
+            inFlight: state.computeInFlight,
+            activeCompute: state.activeCompute !== null,
+            pending: state.liveComputePending,
+            timer: state.liveComputeTimer !== null,
+            label: document.getElementById('computeText').textContent,
+            status: document.getElementById('robotStatusText').textContent
+          });
+        } finally {
+          window.fetch = originalFetch;
+        }
+      })()`,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    const cancelResult = JSON.parse(cancelEvaluation.result.value);
+    if (
+      !cancelResult.sawAbortSignal ||
+      !cancelResult.requestAborted ||
+      cancelResult.computeResult !== false ||
+      cancelResult.timeoutName !== 'TimeoutError' ||
+      !cancelResult.timeoutMessage.includes('timed out') ||
+      !cancelResult.duringCompute.inFlight ||
+      cancelResult.duringCompute.label !== 'Cancel Compute' ||
+      !cancelResult.duringCompute.status.includes('step 1/1') ||
+      !cancelResult.duringCompute.status.includes('elapsed') ||
+      cancelResult.duringCompute.disabled ||
+      !cancelResult.duringCompute.cancelClass ||
+      cancelResult.inFlight ||
+      cancelResult.activeCompute ||
+      cancelResult.pending ||
+      cancelResult.timer ||
+      cancelResult.label !== 'Compute Machining Program' ||
+      !cancelResult.status.includes('Compute cancelled')
+    ) {
+      throw new Error(`Compute cancellation lifecycle failed: ${JSON.stringify(cancelResult)}`);
+    }
+
     await send('Runtime.evaluate', {
       expression:
         "document.getElementById('operationMode').value='machining';" +
@@ -194,9 +289,41 @@ async function main() {
     });
     await waitForEvaluation(
       send,
-      "state.workpieceFilename === 'Adapter.stl' && state.dirty === false && state.robotFrames.length === 12",
-      'Adapter STL did not finish importing and computing.'
+      "state.workpieceFilename === 'Adapter.stl' && !state.uploadInFlight && !state.computeInFlight && " +
+        'state.dirty === true && state.robotFrames.length === 0',
+      'Adapter STL did not stop at the imported preview/setup stage.'
     );
+    const importedPreviewEvaluation = await send('Runtime.evaluate', {
+      expression: `JSON.stringify({
+        dirty: state.dirty,
+        computeInFlight: state.computeInFlight,
+        robotFrames: state.robotFrames.length,
+        workpieceTrace: document.getElementById('realRobotViewer').data
+          ?.some((trace) => String(trace.name).startsWith('Workpiece') && String(trace.name).includes('Adapter.stl')) || false,
+        machiningTool: document.getElementById('realRobotViewer').data
+          ?.some((trace) => trace.name === 'machining_tool') || false,
+        status: document.getElementById('robotStatusText').textContent,
+        computeLabel: document.getElementById('computeText').textContent
+      })`,
+      returnByValue: true
+    });
+    const importedPreview = JSON.parse(importedPreviewEvaluation.result.value);
+    if (
+      importedPreview.dirty !== true ||
+      importedPreview.computeInFlight !== false ||
+      importedPreview.robotFrames !== 0 ||
+      importedPreview.workpieceTrace !== true ||
+      importedPreview.machiningTool !== false ||
+      !importedPreview.status.includes('press Compute') ||
+      importedPreview.computeLabel !== 'Compute Machining Program'
+    ) {
+      throw new Error(`Imported workpiece unexpectedly started IK: ${JSON.stringify(importedPreview)}`);
+    }
+    await send('Runtime.evaluate', {
+      expression: 'computeRobotProgram()',
+      awaitPromise: true,
+      returnByValue: true
+    });
     const importedEvaluation = await send('Runtime.evaluate', {
       expression: `(() => {
         const flangeRecord = state.robotFrames[0].frame_origins
@@ -304,6 +431,23 @@ async function main() {
       expression:
         "document.getElementById('operationMode').value='welding';" +
         "document.getElementById('operationMode').dispatchEvent(new Event('change'));",
+      awaitPromise: true
+    });
+
+    await send('DOM.setFileInputFiles', {
+      nodeId: fileInput.nodeId,
+      files: [path.resolve('Slicing', 'assets', 'workpieces', 'Ramp.stl')]
+    });
+    await waitForEvaluation(
+      send,
+      "state.workpieceFilename === 'Ramp.stl' && !state.uploadInFlight && !state.computeInFlight && " +
+        'state.dirty === true && state.robotFrames.length === 0',
+      'Ramp STL did not stop at the welding preview/setup stage.'
+    );
+    await send('Runtime.evaluate', {
+      expression:
+        "document.getElementById('pathPoints').value='32';" +
+        'markProgramDirty();',
       awaitPromise: true
     });
 
@@ -534,10 +678,7 @@ async function main() {
       throw new Error(`Selected-edge CAD path generation failed: ${JSON.stringify(selectedGeneration)}`);
     }
     await send('Runtime.evaluate', {
-      expression:
-        "document.getElementById('pathType').value='seam_line';" +
-        "document.getElementById('pathType').dispatchEvent(new Event('change',{bubbles:true}));" +
-        'computeRobotProgram()',
+      expression: 'computeRobotProgram()',
       awaitPromise: true,
       returnByValue: true
     });
@@ -550,7 +691,7 @@ async function main() {
         weldingTorch: document.getElementById('realRobotViewer').data
           ?.some((trace) => trace.name === 'fronius_mtb500i') || false,
         workpieceTrace: document.getElementById('realRobotViewer').data
-          ?.some((trace) => String(trace.name).startsWith('Workpiece') && String(trace.name).includes('Adapter.stl')) || false,
+          ?.some((trace) => String(trace.name).startsWith('Workpiece') && String(trace.name).includes('Ramp.stl')) || false,
         machiningPanels: document.querySelectorAll('[data-mode-panel="machining"]:not([hidden])').length,
         weldingPanels: document.querySelectorAll('[data-mode-panel="welding"]:not([hidden])').length,
         heatInput: Number(document.getElementById('heatInput').textContent),
@@ -587,7 +728,7 @@ async function main() {
       weldingResult.minimumToolClearance < weldingResult.requestedClearance ||
       weldingResult.collisionCheckedFrames < 1 ||
       weldingResult.standoff <= 0 ||
-      weldingResult.operation !== 'seam_line' ||
+      weldingResult.operation !== 'seam_edge' ||
       weldingResult.selectedEdgeId !== edgePick.edgeId ||
       weldingResult.reverseWeldEdge !== true ||
       weldingResult.edgeObjects < 1 ||

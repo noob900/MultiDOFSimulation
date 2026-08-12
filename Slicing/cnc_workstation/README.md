@@ -50,7 +50,8 @@ default flange-to-TCP transform, workcell labels, cycle data, and export name.
 Use **Workpiece Setup** to import `.step`, `.stp`, or `.stl` geometry. STEP
 files are tessellated locally with the OpenCascade bindings. The uploaded model is
 centered at its bounding-box center and stored only for the current server
-session.
+session. Import stops at a geometry preview so you can verify placement and,
+for welding, choose the seam before starting IK with **Compute**.
 
 In **Welding** mode, imported parts also expose selectable weld edges. STEP
 imports use the model's original CAD edges, including sampled lines, arcs, and
@@ -80,7 +81,10 @@ Workpiece and TCP XYZABC fields update live. Input is debounced while typing;
 after the value is committed, geometry-driven path generation, IK, frames,
 tool placement, and collision checks run automatically without pressing
 Compute. A revision guard discards stale results when coordinates are edited
-again before an earlier solve finishes.
+again before an earlier solve finishes. While a calculation is active, the
+Compute button becomes **Cancel Compute**, and the status line reports the
+current stage and elapsed time. CAD-path and IK requests have bounded deadlines
+so the interface cannot remain in a computing state indefinitely.
 
 ## CAD Placement Viewport
 

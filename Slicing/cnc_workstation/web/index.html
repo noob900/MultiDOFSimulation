@@ -468,7 +468,12 @@
             </details>
 
             <div class="sidebar-actions">
-              <button type="button" class="button primary" id="computeRobot">
+              <button
+                type="button"
+                class="button primary"
+                id="computeRobot"
+                aria-label="Compute machining robot program"
+              >
                 <span class="loading-indicator"></span>
                 <span id="computeText">Compute Robot Program</span>
               </button>
@@ -523,7 +528,7 @@
               <span class="transform-readout" id="transformReadout">Workpiece XYZABC</span>
             </div>
 
-            <div class="robot-status" id="robotStatus">
+            <div class="robot-status" id="robotStatus" role="status">
               <span class="status-dot warning" id="robotStatusDot"></span>
               <span id="robotStatusText">Edit the path and press Compute Robot Program.</span>
             </div>

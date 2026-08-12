@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import trimesh
@@ -13,6 +14,7 @@ from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 from Slicing.cnc_workstation.server import (
     CadToolpathPlanner,
     CncRobotSimulation,
+    WORKSTATION_PLAYBACK_FRAMES,
     WorkpieceStore,
     frame_xyzabc,
     robot_sim,
@@ -237,6 +239,49 @@ class WeldEdgeSelectionTest(unittest.TestCase):
         self.assertEqual(result["collision"]["status"], "clear")
         self.assertGreaterEqual(result["collision"]["minimum_tool_clearance_mm"], 3.0)
         self.assertLess(result["metrics"]["max_tcp_error_mm"], 0.01)
+        self.assertEqual(
+            result["metrics"]["animation_frames"],
+            WORKSTATION_PLAYBACK_FRAMES,
+        )
+        self.assertEqual(
+            len(result["figure"]["frames"]),
+            WORKSTATION_PLAYBACK_FRAMES,
+        )
+
+    def test_ik_candidate_does_not_launch_unbounded_random_searches(self) -> None:
+        model = CncRobotSimulation(WorkpieceStore()).robot_model
+        target = model.robot.fkine(
+            model.home_q,
+            end=robot_sim.IK_END_LINK,
+        ).A
+        with patch.object(
+            model.robot,
+            "ikine_LM",
+            wraps=model.robot.ikine_LM,
+        ) as solve:
+            model.solve_ik_candidate(target, model.home_q, model.home_q)
+
+        options = solve.call_args.kwargs
+        self.assertEqual(options["ilimit"], 100)
+        self.assertEqual(options["slimit"], 1)
+        self.assertEqual(options["tol"], 1e-6)
+
+    def test_concurrent_robot_solve_is_rejected_instead_of_queued(self) -> None:
+        simulation = CncRobotSimulation(WorkpieceStore())
+        self.assertTrue(simulation.solve_lock.acquire(blocking=False))
+        try:
+            with self.assertRaisesRegex(RuntimeError, "still finishing"):
+                simulation.solve(
+                    [
+                        [900.0, 0.0, 220.0, 0.0, 0.0, 0.0],
+                        [910.0, 0.0, 220.0, 0.0, 0.0, 0.0],
+                    ],
+                    "metric",
+                    mode="machining",
+                    tcp_pose=[300.0, 0.0, 0.0, 0.0, -90.0, 0.0],
+                )
+        finally:
+            simulation.solve_lock.release()
 
     def test_upload_edge_and_preview_payload_shapes(self) -> None:
         serialized = serialize_weld_edges(self.box_asset)

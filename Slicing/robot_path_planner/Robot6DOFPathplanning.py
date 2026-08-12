@@ -93,6 +93,14 @@ IK_BASE_SIDE_PENALTY = 20.0
 IK_CONTINUITY_PENALTY = 0.03
 IK_HOME_POSTURE_PENALTY = 0.005
 IK_RECOVERY_ERROR_MM = 20.0
+# ``solve_ik`` already tries a deterministic set of normal and recovery seeds.
+# Letting each of those candidates launch another 100 random searches made a
+# difficult target expand into tens of thousands of LM solves and could keep
+# the workstation busy for minutes.  Keep every candidate bounded and let the
+# outer seed policy choose the best result.
+IK_CANDIDATE_ITERATION_LIMIT = 100
+IK_CANDIDATE_SEARCH_LIMIT = 1
+IK_CANDIDATE_TOLERANCE = 1e-6
 IK_RECOVERY_SEEDS_DEG = (
     (0.0, -30.0, 120.0, 0.0, 170.0, 0.0),
     (0.0, 60.0, -60.0, 0.0, -90.0, 0.0),
@@ -345,9 +353,9 @@ class RobotModel:
             SE3(target_frame),
             end=IK_END_LINK,
             q0=candidate,
-            ilimit=500,
-            slimit=100,
-            tol=1e-9,
+            ilimit=IK_CANDIDATE_ITERATION_LIMIT,
+            slimit=IK_CANDIDATE_SEARCH_LIMIT,
+            tol=IK_CANDIDATE_TOLERANCE,
             joint_limits=True,
             method="chan",
         )

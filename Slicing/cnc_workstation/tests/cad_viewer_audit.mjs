@@ -302,13 +302,14 @@ async function main() {
         object?.userData.mesh && !['Floor', 'Stock', 'machining_tool'].includes(object.name)
       );
       const before = traces.map((trace) => trace.userData.mesh.geometry.attributes.position.getX(0));
-      goToFrame(180);
+      const targetFrame = Math.max(1, Math.floor((state.figureFrameCount - 1) * 0.6));
+      goToFrame(targetFrame);
       const after = traces.map((trace) => trace.userData.mesh.geometry.attributes.position.getX(0));
       const maxChange = Math.max(...after.map((value, index) => Math.abs(value - before[index])));
-      return JSON.stringify({maxChange, playIndex: state.playIndex});
+      return JSON.stringify({maxChange, playIndex: state.playIndex, targetFrame});
     })()`));
     assert(
-      playback.playIndex === 180 && playback.maxChange > 0.01,
+      playback.playIndex === playback.targetFrame && playback.maxChange > 0.01,
       'Three.js robot geometry did not animate to the requested frame',
       playback
     );

@@ -73,6 +73,7 @@ MAX_SELECTABLE_WELD_EDGES = 750
 MAX_WELD_EDGE_POINTS = 256
 MAX_STEP_EDGES_TO_SAMPLE = 5_000
 STL_FEATURE_EDGE_ANGLE_DEG = 30.0
+WORKSTATION_PLAYBACK_FRAMES = 90
 SUPPORTED_WORKPIECE_EXTENSIONS = {".step", ".stp", ".stl"}
 
 
@@ -1716,7 +1717,11 @@ class CncRobotSimulation:
                 f"Torch clearance must be between 0 and {MAX_WELDING_CLEARANCE_MM:g} mm."
             )
 
-        with self.solve_lock:
+        if not self.solve_lock.acquire(blocking=False):
+            raise RuntimeError(
+                "Another robot computation is still finishing. Wait a moment, then press Compute again."
+            )
+        try:
             self.robot_model.configure_tool(mode, tcp_values)
             return self.solve_configured(
                 pose_values,
@@ -1727,6 +1732,8 @@ class CncRobotSimulation:
                 use_program_orientation,
                 welding_clearance_mm,
             )
+        finally:
+            self.solve_lock.release()
 
     def solve_configured(
         self,
@@ -1744,7 +1751,7 @@ class CncRobotSimulation:
         ]
         path = CncToolPath(target_frames)
         sampled_indices = path.sample_indices()
-        simulator, figure = self.robot_figure(path)
+        simulator = self.robot_simulator(path)
         q_values = simulator.robot_motion_q
         solved_targets = simulator.target_frames
         collision_report = None
@@ -1755,6 +1762,9 @@ class CncRobotSimulation:
                 unit_mode,
                 welding_clearance_mm,
             )
+        # Collision failures should be reported before spending most of the
+        # request serializing the animated robot scene.
+        figure = self.simulator_figure(simulator)
         frames = [
             self.robot_frame(q, unit_mode, sampled_indices[index], pose_values[sampled_indices[index]])
             for index, q in enumerate(q_values)
@@ -1786,16 +1796,17 @@ class CncRobotSimulation:
             "tcp_from_flange": frame_xyzabc(self.robot_model.tcp_from_flange_mm, unit_mode),
         }
 
-    def robot_figure(self, path: CncToolPath) -> tuple[robot_sim.RobotHtmlSimulator, dict]:
-        simulator = robot_sim.RobotHtmlSimulator(
+    def robot_simulator(self, path: CncToolPath) -> robot_sim.RobotHtmlSimulator:
+        return robot_sim.RobotHtmlSimulator(
             self.robot_model,
             HTML_PATH,
             workobject=None,
             surface_path=path,
-            animation_frames=max(robot_sim.ANIMATION_FRAMES, len(path.frames)),
+            animation_frames=WORKSTATION_PLAYBACK_FRAMES,
         )
-        figure_json = json.loads(pio.to_json(simulator.figure(), validate=False))
-        return simulator, figure_json
+
+    def simulator_figure(self, simulator: robot_sim.RobotHtmlSimulator) -> dict:
+        return json.loads(pio.to_json(simulator.figure(), validate=False))
 
     def validate_welding_playback(
         self,
@@ -1925,7 +1936,12 @@ class CncRobotSimulation:
         metrics = {
             "program_poses": int(len(pose_values)),
             "ik_poses": int(len(q_values)),
-            "animation_frames": int(max(robot_sim.ANIMATION_FRAMES, len(target_frames))),
+            "animation_frames": int(
+                max(
+                    WORKSTATION_PLAYBACK_FRAMES,
+                    min(len(target_frames), robot_sim.MAX_IK_FRAMES),
+                )
+            ),
             "travel": travel_display,
             "travel_unit": "in" if unit_mode == "imperial" else "mm",
             "cycle_time_s": cycle_time_s,
@@ -2322,11 +2338,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, status: int, payload: dict) -> None:
         data = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            # A browser cancellation does not interrupt the numerical solve,
+            # but it should not turn the finished request into a server error.
+            return
 
 
 def main() -> None:
