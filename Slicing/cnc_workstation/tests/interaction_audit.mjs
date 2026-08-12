@@ -234,7 +234,7 @@ async function main() {
       };
     })()`);
     assert(
-      welding.mode === 'welding' && welding.visiblePanels === 2 && welding.options === 3 &&
+      welding.mode === 'welding' && welding.visiblePanels === 2 && welding.options === 4 &&
         Math.abs(welding.livePower - 6.6) < 0.001 && Math.abs(welding.buttonPower - 6.16) < 0.001 &&
         welding.resetVoltage === 24 &&
         Math.abs(welding.resetPower - 5.28) < 0.001,

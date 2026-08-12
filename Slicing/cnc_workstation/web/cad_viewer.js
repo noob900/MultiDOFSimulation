@@ -200,6 +200,14 @@ class CadWorkcellViewer {
     this.flangeMatrix = new THREE.Matrix4();
     this.editRoots = {workpiece: null, tcp: null};
     this.visibility = {frames: true, path: true, stock: true};
+    this.weldEdges = [];
+    this.weldEdgeObjects = [];
+    this.weldEdgeGroup = null;
+    this.selectedWeldEdgeId = null;
+    this.hoveredWeldEdgeId = null;
+    this.weldEdgeSelectionEnabled = false;
+    this.weldEdgesVisible = true;
+    this.weldEdgeModelDiagonal = 100;
     this.pointerStart = null;
     this.gizmoGesture = false;
     this.hasFitCamera = false;
@@ -250,6 +258,8 @@ class CadWorkcellViewer {
     this.renderer.domElement.addEventListener('pointerdown', (event) => {
       this.pointerStart = [event.clientX, event.clientY];
     });
+    this.renderer.domElement.addEventListener('pointermove', (event) => this.hoverWeldEdge(event));
+    this.renderer.domElement.addEventListener('pointerleave', () => this.setHoveredWeldEdge(null));
     this.renderer.domElement.addEventListener('pointerup', (event) => this.pickEditableObject(event));
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -304,7 +314,15 @@ class CadWorkcellViewer {
 
     const workpieceMatrix = matrixFromPose(context.workpieceWorldPose, this.unitMode);
     const tcpMatrix = matrixFromPose(context.tcpWorldPose, this.unitMode);
-    this.createEditRoot('workpiece', this.workpieceTraceIndices(), workpieceMatrix);
+    const workpieceLocalCoordinates = Boolean(
+      figure.workpieceLocalCoordinates || context.workpieceLocalCoordinates
+    );
+    this.createEditRoot(
+      'workpiece',
+      this.workpieceTraceIndices(),
+      workpieceMatrix,
+      workpieceLocalCoordinates
+    );
     this.createEditRoot('tcp', this.tcpTraceIndices(), tcpMatrix);
     this.setVisibility(this.visibility);
     this.emptyState.hidden = true;
@@ -326,6 +344,10 @@ class CadWorkcellViewer {
     disposeChildren(this.content);
     this.traceObjects = [];
     this.editRoots = {workpiece: null, tcp: null};
+    this.weldEdgeObjects = [];
+    this.weldEdgeGroup = null;
+    this.hoveredWeldEdgeId = null;
+    this.weldEdgeModelDiagonal = 100;
   }
 
   clear() {
@@ -524,7 +546,7 @@ class CadWorkcellViewer {
     return indices;
   }
 
-  createEditRoot(target, indices, worldMatrix) {
+  createEditRoot(target, indices, worldMatrix, childrenAreLocal = false) {
     if (!indices.length) {
       return;
     }
@@ -533,7 +555,9 @@ class CadWorkcellViewer {
     root.userData.editTarget = target;
     this.applyRootMatrix(root, worldMatrix);
     this.content.add(root);
-    const inverse = worldMatrix.clone().invert();
+    const childMatrix = childrenAreLocal
+      ? new THREE.Matrix4()
+      : worldMatrix.clone().invert();
     indices.forEach((index) => {
       const traceObject = this.traceObjects[index];
       if (!traceObject) {
@@ -541,7 +565,8 @@ class CadWorkcellViewer {
       }
       root.add(traceObject);
       traceObject.matrixAutoUpdate = false;
-      traceObject.matrix.copy(inverse);
+      traceObject.matrix.copy(childMatrix);
+      traceObject.userData.localToEditRoot = childrenAreLocal;
       traceObject.userData.editTarget = target;
       this.tagEditableDescendants(traceObject, target);
     });
@@ -572,7 +597,7 @@ class CadWorkcellViewer {
     const inverse = worldMatrix.clone().invert();
     root.children.forEach((child) => {
       child.matrixAutoUpdate = false;
-      child.matrix.copy(inverse);
+      child.matrix.copy(child.userData.localToEditRoot ? new THREE.Matrix4() : inverse);
     });
     root.updateMatrixWorld(true);
   }
@@ -607,7 +632,7 @@ class CadWorkcellViewer {
     }
     this.selectedTarget = target;
     const root = this.editRoots[target];
-    if (root) {
+    if (root && !this.weldEdgeSelectionEnabled) {
       this.transformControls.attach(root);
     } else {
       this.transformControls.detach();
@@ -692,10 +717,17 @@ class CadWorkcellViewer {
     if (movement > 4) {
       return;
     }
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    this.pointer.x = (event.clientX - rect.left) / rect.width * 2 - 1;
-    this.pointer.y = -(event.clientY - rect.top) / rect.height * 2 + 1;
-    this.raycaster.setFromCamera(this.pointer, this.camera);
+    if (!this.updatePointerFromEvent(event)) {
+      return;
+    }
+    if (this.weldEdgeSelectionEnabled) {
+      const weldEdgeId = this.pickWeldEdgeAtCurrentPointer();
+      if (weldEdgeId) {
+        this.setSelectedWeldEdge(weldEdgeId);
+        this.callbacks.onWeldEdgeSelection?.(weldEdgeId);
+      }
+      return;
+    }
     const pickable = [];
     Object.values(this.editRoots).forEach((root) => {
       root?.traverse((object) => {
@@ -708,6 +740,185 @@ class CadWorkcellViewer {
     if (hit?.object.userData.editTarget) {
       this.selectTarget(hit.object.userData.editTarget);
     }
+  }
+
+  setWeldEdges(edges = [], options = {}) {
+    this.weldEdges = Array.isArray(edges) ? edges : [];
+    if (Object.prototype.hasOwnProperty.call(options, 'selectedEdgeId')) {
+      this.selectedWeldEdgeId = options.selectedEdgeId || null;
+    }
+    if (Object.prototype.hasOwnProperty.call(options, 'visible')) {
+      this.weldEdgesVisible = Boolean(options.visible);
+    }
+    this.setWeldEdgeSelectionEnabled(Boolean(options.enabled), false);
+    this.rebuildWeldEdgeOverlay();
+  }
+
+  rebuildWeldEdgeOverlay() {
+    if (this.weldEdgeGroup) {
+      this.weldEdgeGroup.parent?.remove(this.weldEdgeGroup);
+      disposeChildren(this.weldEdgeGroup);
+    }
+    this.weldEdgeObjects = [];
+    this.weldEdgeGroup = null;
+    const root = this.editRoots.workpiece;
+    if (!root || !this.weldEdges.length) {
+      this.render();
+      return;
+    }
+
+    const group = new THREE.Group();
+    group.name = 'weld-edge-overlay';
+    group.userData.localToEditRoot = true;
+    group.matrixAutoUpdate = false;
+    group.matrix.identity();
+    const edgeBounds = new THREE.Box3();
+    this.weldEdges.forEach((edge) => {
+      const points = Array.isArray(edge.pointsMm)
+        ? edge.pointsMm
+            .filter((point) => Array.isArray(point) && point.length >= 3 && finitePoint(...point))
+            .map((point) => new THREE.Vector3(Number(point[0]), Number(point[1]), Number(point[2])))
+        : [];
+      if (points.length < 2) {
+        return;
+      }
+      points.forEach((point) => edgeBounds.expandByPoint(point));
+      if (edge.closed && !points[0].equals(points[points.length - 1])) {
+        points.push(points[0].clone());
+      }
+      const geometry = new THREE.BufferGeometry().setFromPoints(points);
+      geometry.computeBoundingSphere();
+      const material = new THREE.LineBasicMaterial({
+        color: '#00a9bd',
+        transparent: true,
+        opacity: 0.72,
+        depthTest: true,
+        depthWrite: false
+      });
+      const line = new THREE.Line(geometry, material);
+      line.name = String(edge.label || edge.id || 'Weld edge');
+      line.renderOrder = 1000;
+      line.userData.weldEdgeId = String(edge.id);
+      line.userData.localToEditRoot = true;
+      group.add(line);
+      this.weldEdgeObjects.push(line);
+    });
+    root.add(group);
+    this.weldEdgeGroup = group;
+    this.weldEdgeModelDiagonal = edgeBounds.isEmpty()
+      ? 100
+      : Math.max(0.1, edgeBounds.getSize(new THREE.Vector3()).length());
+    this.updateWeldEdgeAppearance();
+    root.updateMatrixWorld(true);
+    this.render();
+  }
+
+  setWeldEdgeSelectionEnabled(enabled, render = true) {
+    this.weldEdgeSelectionEnabled = Boolean(enabled) && this.weldEdges.length > 0;
+    this.renderer.domElement.classList.toggle(
+      'edge-selection-active',
+      this.weldEdgeSelectionEnabled
+    );
+    this.renderer.domElement.setAttribute(
+      'aria-label',
+      this.weldEdgeSelectionEnabled
+        ? '3D workcell. Weld edge selection is active; click a highlighted edge.'
+        : 'Interactive 3D robot workcell.'
+    );
+    if (this.weldEdgeSelectionEnabled) {
+      this.transformControls.detach();
+    } else {
+      this.setHoveredWeldEdge(null, false);
+      const root = this.editRoots[this.selectedTarget];
+      if (root) {
+        this.transformControls.attach(root);
+      }
+    }
+    this.updateWeldEdgeAppearance();
+    if (render) {
+      this.render();
+    }
+  }
+
+  setSelectedWeldEdge(edgeId) {
+    this.selectedWeldEdgeId = edgeId || null;
+    this.updateWeldEdgeAppearance();
+    this.render();
+  }
+
+  setHoveredWeldEdge(edgeId, render = true) {
+    if (this.hoveredWeldEdgeId === edgeId) {
+      return;
+    }
+    this.hoveredWeldEdgeId = edgeId;
+    this.updateWeldEdgeAppearance();
+    if (render) {
+      this.render();
+    }
+  }
+
+  updateWeldEdgeAppearance() {
+    this.weldEdgeObjects.forEach((line) => {
+      const edgeId = line.userData.weldEdgeId;
+      const selected = edgeId === this.selectedWeldEdgeId;
+      const hovered = edgeId === this.hoveredWeldEdgeId;
+      line.visible = this.weldEdgesVisible && (
+        this.weldEdgeSelectionEnabled || selected
+      );
+      line.material.color.set(selected ? '#ff6b16' : hovered ? '#f4bf31' : '#00a9bd');
+      line.material.opacity = selected ? 1 : hovered ? 0.95 : 0.72;
+    });
+  }
+
+  updatePointerFromEvent(event) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) {
+      return false;
+    }
+    this.pointer.x = (event.clientX - rect.left) / rect.width * 2 - 1;
+    this.pointer.y = -(event.clientY - rect.top) / rect.height * 2 + 1;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const distance = Math.max(1, this.camera.position.distanceTo(this.orbitControls.target));
+    const worldPerPixel = 2 * distance * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)) / rect.height;
+    const diagonal = this.weldEdgeModelDiagonal;
+    const minimumThreshold = Math.max(0.03, diagonal * 0.0005);
+    const maximumThreshold = Math.max(0.15, diagonal * 0.015);
+    this.raycaster.params.Line.threshold = THREE.MathUtils.clamp(
+      worldPerPixel * 6,
+      minimumThreshold,
+      maximumThreshold
+    );
+    return true;
+  }
+
+  pickWeldEdgeAtCurrentPointer() {
+    const visibleEdges = this.weldEdgeObjects.filter((line) => line.visible);
+    const edgeHits = this.raycaster.intersectObjects(visibleEdges, false);
+    if (!edgeHits.length) {
+      return null;
+    }
+    const workpieceMeshes = [];
+    this.editRoots.workpiece?.traverse((object) => {
+      if (object.isMesh && object.visible && object.userData.editTarget === 'workpiece') {
+        workpieceMeshes.push(object);
+      }
+    });
+    const surfaceHit = this.raycaster.intersectObjects(workpieceMeshes, false)[0];
+    const visibilityTolerance = Math.max(0.1, this.raycaster.params.Line.threshold * 1.5);
+    const visibleHit = edgeHits.find((hit) => (
+      !surfaceHit || hit.distance <= surfaceHit.distance + visibilityTolerance
+    ));
+    return visibleHit?.object.userData.weldEdgeId || null;
+  }
+
+  hoverWeldEdge(event) {
+    if (!this.weldEdgeSelectionEnabled || event.buttons || !this.figure) {
+      return;
+    }
+    if (!this.updatePointerFromEvent(event)) {
+      return;
+    }
+    this.setHoveredWeldEdge(this.pickWeldEdgeAtCurrentPointer());
   }
 
   setVisibility(nextVisibility) {

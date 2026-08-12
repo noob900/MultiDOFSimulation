@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -68,6 +69,10 @@ WELDING_YAW_CANDIDATES_DEG = (
 AUTO_OPEN_BROWSER = os.environ.get("CNC_AUTO_OPEN_BROWSER", "1") not in {"0", "false", "False"}
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_WORKPIECE_TRIANGLES = 120_000
+MAX_SELECTABLE_WELD_EDGES = 750
+MAX_WELD_EDGE_POINTS = 256
+MAX_STEP_EDGES_TO_SAMPLE = 5_000
+STL_FEATURE_EDGE_ANGLE_DEG = 30.0
 SUPPORTED_WORKPIECE_EXTENSIONS = {".step", ".stp", ".stl"}
 
 
@@ -105,12 +110,24 @@ def frame_xyzabc(frame: np.ndarray, unit_mode: str = "metric") -> list[float]:
 
 
 @dataclass(frozen=True)
+class WeldEdge:
+    edge_id: str
+    points_mm: np.ndarray
+    normals: np.ndarray
+    length_mm: float
+    kind: str
+    closed: bool = False
+
+
+@dataclass(frozen=True)
 class WorkpieceMesh:
     asset_id: str
     filename: str
     vertices_mm: np.ndarray
     faces: np.ndarray
     size_mm: np.ndarray
+    weld_edges: tuple[WeldEdge, ...] = ()
+    weld_edge_count_total: int = 0
 
 
 @dataclass(frozen=True)
@@ -207,19 +224,45 @@ class WorkpieceStore:
             temporary_file.write(data)
             temporary_path = Path(temporary_file.name)
         try:
-            vertices, faces = self.tessellate(temporary_path, extension)
+            step_edge_points: list[np.ndarray] = []
+            step_edge_count_total = 0
+            if extension == ".stl":
+                vertices, faces = self.validate_mesh(
+                    *self.tessellate_stl(temporary_path)
+                )
+            else:
+                shape = self.read_step_shape(temporary_path)
+                vertices, faces = self.validate_mesh(
+                    *self.tessellate_step_shape(shape)
+                )
+                step_edge_points, step_edge_count_total = self.sample_step_edges(shape)
         finally:
             temporary_path.unlink(missing_ok=True)
 
         minimum = vertices.min(axis=0)
         maximum = vertices.max(axis=0)
-        vertices = vertices - (minimum + maximum) * 0.5
+        center = (minimum + maximum) * 0.5
+        vertices = vertices - center
+        if step_edge_points:
+            weld_edges, finalized_edge_count = self.make_step_weld_edges(
+                vertices,
+                faces,
+                [points - center for points in step_edge_points],
+            )
+            weld_edge_count_total = max(step_edge_count_total, finalized_edge_count)
+        else:
+            weld_edges, weld_edge_count_total = self.extract_mesh_weld_edges(
+                vertices,
+                faces,
+            )
         asset = WorkpieceMesh(
             asset_id=secrets.token_urlsafe(12),
             filename=safe_name,
             vertices_mm=vertices,
             faces=faces,
             size_mm=maximum - minimum,
+            weld_edges=weld_edges,
+            weld_edge_count_total=weld_edge_count_total,
         )
         with self.lock:
             self.assets[asset.asset_id] = asset
@@ -245,16 +288,10 @@ class WorkpieceStore:
             raise ValueError("STL contains no mesh geometry.")
         return np.asarray(mesh.vertices, dtype=float), np.asarray(mesh.faces, dtype=int)
 
-    def tessellate_step(self, path: Path) -> tuple[np.ndarray, np.ndarray]:
+    def read_step_shape(self, path: Path):
         try:
-            from OCP.BRep import BRep_Tool
-            from OCP.BRepMesh import BRepMesh_IncrementalMesh
             from OCP.IFSelect import IFSelect_RetDone
             from OCP.STEPControl import STEPControl_Reader
-            from OCP.TopAbs import TopAbs_Orientation, TopAbs_ShapeEnum
-            from OCP.TopExp import TopExp_Explorer
-            from OCP.TopLoc import TopLoc_Location
-            from OCP.TopoDS import TopoDS
         except ImportError as exc:
             raise ValueError(
                 "STEP support is unavailable. Install the dependencies from requirements.txt."
@@ -271,6 +308,23 @@ class WorkpieceStore:
             raise ValueError(f"STEP could not be read: {exc}") from exc
         if shape.IsNull():
             raise ValueError("STEP contains no solid or surface geometry.")
+        return shape
+
+    def tessellate_step(self, path: Path) -> tuple[np.ndarray, np.ndarray]:
+        return self.tessellate_step_shape(self.read_step_shape(path))
+
+    def tessellate_step_shape(self, shape) -> tuple[np.ndarray, np.ndarray]:
+        try:
+            from OCP.BRep import BRep_Tool
+            from OCP.BRepMesh import BRepMesh_IncrementalMesh
+            from OCP.TopAbs import TopAbs_Orientation, TopAbs_ShapeEnum
+            from OCP.TopExp import TopExp_Explorer
+            from OCP.TopLoc import TopLoc_Location
+            from OCP.TopoDS import TopoDS
+        except ImportError as exc:
+            raise ValueError(
+                "STEP support is unavailable. Install the dependencies from requirements.txt."
+            ) from exc
 
         vertices: list[tuple[float, float, float]] = []
         faces: list[tuple[int, int, int]] = []
@@ -313,6 +367,427 @@ class WorkpieceStore:
         if not vertices or not faces:
             raise ValueError("STEP contains no tessellatable faces.")
         return np.asarray(vertices, dtype=float), np.asarray(faces, dtype=int)
+
+    def sample_step_edges(self, shape) -> tuple[list[np.ndarray], int]:
+        """Return de-duplicated OpenCascade topology edges as sampled polylines."""
+        try:
+            from OCP.BRepAdaptor import BRepAdaptor_Curve
+            from OCP.GCPnts import GCPnts_QuasiUniformDeflection
+            from OCP.TopAbs import TopAbs_ShapeEnum
+            from OCP.TopExp import TopExp
+            from OCP.TopTools import TopTools_IndexedMapOfShape
+            from OCP.TopoDS import TopoDS
+        except ImportError:
+            return [], 0
+
+        edge_map = TopTools_IndexedMapOfShape()
+        TopExp.MapShapes_s(shape, TopAbs_ShapeEnum.TopAbs_EDGE, edge_map)
+        total_edge_count = int(edge_map.Extent())
+        unique_edges = [
+            TopoDS.Edge_s(edge_map.FindKey(index))
+            for index in range(1, min(total_edge_count, MAX_STEP_EDGES_TO_SAMPLE) + 1)
+        ]
+
+        sampled_edges: list[np.ndarray] = []
+        for edge in unique_edges:
+            try:
+                curve = BRepAdaptor_Curve(edge)
+            except Exception:
+                continue
+            try:
+                sampler = GCPnts_QuasiUniformDeflection(curve, 0.2)
+                if sampler.IsDone() and sampler.NbPoints() >= 2:
+                    points = np.asarray(
+                        [
+                            [
+                                sampler.Value(index).X(),
+                                sampler.Value(index).Y(),
+                                sampler.Value(index).Z(),
+                            ]
+                            for index in range(1, sampler.NbPoints() + 1)
+                        ],
+                        dtype=float,
+                    )
+                else:
+                    raise ValueError("OpenCascade did not sample the edge.")
+            except Exception:
+                try:
+                    points = np.asarray(
+                        [
+                            [
+                                curve.Value(parameter).X(),
+                                curve.Value(parameter).Y(),
+                                curve.Value(parameter).Z(),
+                            ]
+                            for parameter in (
+                                curve.FirstParameter(),
+                                curve.LastParameter(),
+                            )
+                        ],
+                        dtype=float,
+                    )
+                except Exception:
+                    continue
+            if len(points) >= 2 and np.all(np.isfinite(points)):
+                sampled_edges.append(points)
+        return sampled_edges, total_edge_count
+
+    def make_step_weld_edges(
+        self,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+        edge_points: list[np.ndarray],
+    ) -> tuple[tuple[WeldEdge, ...], int]:
+        records = []
+        for points in edge_points:
+            normals = self.nearest_vertex_normals(vertices, faces, points)
+            tolerance = max(float(np.ptp(vertices, axis=0).max()) * 1e-6, 1e-7)
+            closed = float(np.linalg.norm(points[0] - points[-1])) <= tolerance
+            normals = self.project_normals_perpendicular_to_edge(
+                points,
+                normals,
+                closed,
+            )
+            records.append((points, normals, "cad", closed))
+        return self.finalize_weld_edges(records)
+
+    def extract_mesh_weld_edges(
+        self,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+    ) -> tuple[tuple[WeldEdge, ...], int]:
+        """Extract STL boundary and sharp edges while excluding face diagonals."""
+        import trimesh
+
+        mesh = trimesh.Trimesh(vertices=vertices.copy(), faces=faces.copy(), process=False)
+        if mesh.is_watertight:
+            mesh.fix_normals()
+        face_normals = np.asarray(mesh.face_normals, dtype=float)
+        directed_edges = np.vstack(
+            (faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]])
+        )
+        owning_faces = np.tile(np.arange(len(faces), dtype=int), 3)
+        sorted_edges = np.sort(directed_edges, axis=1)
+        unique_edges, inverse, counts = np.unique(
+            sorted_edges,
+            axis=0,
+            return_inverse=True,
+            return_counts=True,
+        )
+        grouped_order = np.argsort(inverse, kind="stable")
+        grouped_offsets = np.concatenate(([0], np.cumsum(counts)))
+        sharp_cosine = float(np.cos(np.radians(STL_FEATURE_EDGE_ANGLE_DEG)))
+        segments: list[tuple[int, int, np.ndarray, str]] = []
+        for edge_index, (first_vertex, second_vertex) in enumerate(unique_edges):
+            occurrence_indices = grouped_order[
+                grouped_offsets[edge_index] : grouped_offsets[edge_index + 1]
+            ]
+            incident_faces = owning_faces[occurrence_indices]
+            if len(incident_faces) == 1:
+                kind = "boundary"
+            elif len(incident_faces) == 2:
+                dot = float(
+                    np.clip(
+                        np.dot(
+                            face_normals[int(incident_faces[0])],
+                            face_normals[int(incident_faces[1])],
+                        ),
+                        -1.0,
+                        1.0,
+                    )
+                )
+                if dot > sharp_cosine:
+                    continue
+                kind = "sharp"
+            else:
+                # A non-manifold mesh edge does not have one unambiguous
+                # outward approach direction, so it is unsafe as a weld seam.
+                continue
+
+            normal = np.sum(face_normals[incident_faces], axis=0)
+            normal_length = float(np.linalg.norm(normal))
+            if normal_length < 1e-12:
+                normal = face_normals[int(incident_faces[0])]
+            else:
+                normal = normal / normal_length
+            segments.append(
+                (int(first_vertex), int(second_vertex), np.asarray(normal), kind)
+            )
+
+        records = self.chain_mesh_edge_segments(vertices, segments)
+        return self.finalize_weld_edges(records)
+
+    def chain_mesh_edge_segments(
+        self,
+        vertices: np.ndarray,
+        segments: list[tuple[int, int, np.ndarray, str]],
+    ) -> list[tuple[np.ndarray, np.ndarray, str, bool]]:
+        records: list[tuple[np.ndarray, np.ndarray, str, bool]] = []
+        for kind in ("boundary", "sharp"):
+            matching = [
+                index for index, segment in enumerate(segments) if segment[3] == kind
+            ]
+            if not matching:
+                continue
+            adjacency: dict[int, list[int]] = {}
+            for segment_index in matching:
+                first, second, _normal, _kind = segments[segment_index]
+                adjacency.setdefault(first, []).append(segment_index)
+                adjacency.setdefault(second, []).append(segment_index)
+            for incident in adjacency.values():
+                incident.sort()
+
+            visited: set[int] = set()
+
+            def walk(start_vertex: int, start_segment: int):
+                point_indices = [start_vertex]
+                segment_normals: list[np.ndarray] = []
+                current_vertex = start_vertex
+                current_segment = start_segment
+                while current_segment not in visited:
+                    visited.add(current_segment)
+                    first, second, normal, _segment_kind = segments[current_segment]
+                    next_vertex = second if first == current_vertex else first
+                    point_indices.append(next_vertex)
+                    segment_normals.append(normal)
+                    if next_vertex == start_vertex:
+                        break
+                    candidates = [
+                        candidate
+                        for candidate in adjacency[next_vertex]
+                        if candidate not in visited
+                    ]
+                    if len(adjacency[next_vertex]) != 2 or not candidates:
+                        break
+                    current_vertex = next_vertex
+                    current_segment = candidates[0]
+
+                points = vertices[np.asarray(point_indices, dtype=int)]
+                normals = np.zeros_like(points)
+                for index, normal in enumerate(segment_normals):
+                    normals[index] += normal
+                    normals[index + 1] += normal
+                closed = point_indices[0] == point_indices[-1]
+                if closed and len(normals) > 1:
+                    combined = normals[0] + normals[-1]
+                    normals[0] = combined
+                    normals[-1] = combined
+                for index in range(len(normals)):
+                    length = float(np.linalg.norm(normals[index]))
+                    normals[index] = (
+                        normals[index] / length
+                        if length >= 1e-12
+                        else np.array([0.0, 0.0, 1.0], dtype=float)
+                    )
+                return points, normals, kind, closed
+
+            branch_vertices = sorted(
+                vertex for vertex, incident in adjacency.items() if len(incident) != 2
+            )
+            for start_vertex in branch_vertices:
+                for start_segment in adjacency[start_vertex]:
+                    if start_segment not in visited:
+                        records.append(walk(start_vertex, start_segment))
+            for start_segment in matching:
+                if start_segment in visited:
+                    continue
+                first, second, _normal, _kind = segments[start_segment]
+                records.append(walk(min(first, second), start_segment))
+        return records
+
+    def nearest_vertex_normals(
+        self,
+        vertices: np.ndarray,
+        faces: np.ndarray,
+        points: np.ndarray,
+    ) -> np.ndarray:
+        import trimesh
+        from scipy.spatial import cKDTree
+
+        mesh = trimesh.Trimesh(vertices=vertices.copy(), faces=faces.copy(), process=False)
+        if mesh.is_watertight:
+            mesh.fix_normals()
+        _distance, indices = cKDTree(vertices).query(np.asarray(points, dtype=float))
+        normals = np.asarray(mesh.vertex_normals, dtype=float)[
+            np.asarray(indices, dtype=int)
+        ]
+        lengths = np.linalg.norm(normals, axis=1)
+        invalid = lengths < 1e-12
+        normals[~invalid] /= lengths[~invalid, None]
+        normals[invalid] = np.array([0.0, 0.0, 1.0], dtype=float)
+        return normals
+
+    @staticmethod
+    def project_normals_perpendicular_to_edge(
+        points: np.ndarray,
+        normals: np.ndarray,
+        closed: bool,
+    ) -> np.ndarray:
+        """Remove any seam-tangent component from edge approach normals."""
+        points = np.asarray(points, dtype=float)
+        projected = np.asarray(normals, dtype=float).copy()
+        duplicate_endpoint = bool(
+            closed
+            and len(points) > 2
+            and float(np.linalg.norm(points[0] - points[-1])) <= 1e-7
+        )
+        tangent_points = points[:-1] if duplicate_endpoint else points
+        tangent_normals = projected[:-1] if duplicate_endpoint else projected
+        tangents = np.empty_like(tangent_points)
+        if closed and len(tangent_points) > 2:
+            tangents[:] = np.roll(tangent_points, -1, axis=0) - np.roll(
+                tangent_points,
+                1,
+                axis=0,
+            )
+        else:
+            tangents[0] = tangent_points[1] - tangent_points[0]
+            tangents[-1] = tangent_points[-1] - tangent_points[-2]
+            if len(tangent_points) > 2:
+                tangents[1:-1] = tangent_points[2:] - tangent_points[:-2]
+
+        for index, tangent in enumerate(tangents):
+            tangent_length = float(np.linalg.norm(tangent))
+            if tangent_length < 1e-12:
+                continue
+            tangent = tangent / tangent_length
+            normal = tangent_normals[index] - tangent * float(
+                np.dot(tangent_normals[index], tangent)
+            )
+            normal_length = float(np.linalg.norm(normal))
+            if normal_length < 1e-12:
+                reference = (
+                    np.array([0.0, 0.0, 1.0], dtype=float)
+                    if abs(float(tangent[2])) < 0.9
+                    else np.array([1.0, 0.0, 0.0], dtype=float)
+                )
+                normal = reference - tangent * float(np.dot(reference, tangent))
+                normal_length = float(np.linalg.norm(normal))
+            tangent_normals[index] = normal / max(normal_length, 1e-12)
+
+        if duplicate_endpoint:
+            projected[-1] = projected[0]
+        return projected
+
+    def finalize_weld_edges(
+        self,
+        records: list[tuple[np.ndarray, np.ndarray, str, bool]],
+    ) -> tuple[tuple[WeldEdge, ...], int]:
+        candidates: list[tuple[np.ndarray, np.ndarray, str, bool, float]] = []
+        for raw_points, raw_normals, kind, closed in records:
+            points = np.asarray(raw_points, dtype=float)
+            normals = np.asarray(raw_normals, dtype=float)
+            if points.ndim != 2 or points.shape[1] != 3 or len(points) < 2:
+                continue
+            keep = np.concatenate(
+                ([True], np.linalg.norm(np.diff(points, axis=0), axis=1) > 1e-10)
+            )
+            points = points[keep]
+            normals = normals[keep]
+            if len(points) < 2:
+                continue
+            length = float(np.sum(np.linalg.norm(np.diff(points, axis=0), axis=1)))
+            if not np.isfinite(length) or length <= 1e-8:
+                continue
+            if len(points) > MAX_WELD_EDGE_POINTS:
+                points, normals = self.resample_edge_values(
+                    points,
+                    normals,
+                    MAX_WELD_EDGE_POINTS,
+                )
+            if not closed and tuple(points[-1]) < tuple(points[0]):
+                points = points[::-1].copy()
+                normals = normals[::-1].copy()
+            candidates.append((points, normals, kind, bool(closed), length))
+
+        candidates.sort(
+            key=lambda item: (
+                -item[4],
+                item[2],
+                tuple(np.round(item[0][0], 9)),
+                tuple(np.round(item[0][-1], 9)),
+            )
+        )
+        finalized: list[WeldEdge] = []
+        used_ids: dict[str, int] = {}
+        for points, normals, kind, closed, length in candidates[
+            :MAX_SELECTABLE_WELD_EDGES
+        ]:
+            base_id = self.geometry_edge_id(points, kind, closed)
+            duplicate_number = used_ids.get(base_id, 0) + 1
+            used_ids[base_id] = duplicate_number
+            edge_id = (
+                base_id if duplicate_number == 1 else f"{base_id}-{duplicate_number}"
+            )
+            finalized.append(
+                WeldEdge(
+                    edge_id=edge_id,
+                    points_mm=points,
+                    normals=normals,
+                    length_mm=length,
+                    kind=kind,
+                    closed=closed,
+                )
+            )
+        return tuple(finalized), len(candidates)
+
+    @classmethod
+    def geometry_edge_id(
+        cls,
+        points: np.ndarray,
+        kind: str,
+        closed: bool,
+    ) -> str:
+        sample_count = 32
+        placeholder_normals = np.tile([0.0, 0.0, 1.0], (len(points), 1))
+        if closed:
+            sampled, _normals = cls.resample_edge_values(
+                points,
+                placeholder_normals,
+                sample_count + 1,
+            )
+            quantized = np.round(sampled[:-1] * 1e5).astype(np.int64)
+            forward = [tuple(row) for row in quantized]
+            backward = list(reversed(forward))
+            canonical = min(
+                tuple(sequence[offset:] + sequence[:offset])
+                for sequence in (forward, backward)
+                for offset in range(sample_count)
+            )
+        else:
+            sampled, _normals = cls.resample_edge_values(
+                points,
+                placeholder_normals,
+                sample_count,
+            )
+            forward = tuple(tuple(row) for row in np.round(sampled * 1e5).astype(np.int64))
+            backward = tuple(reversed(forward))
+            canonical = min(forward, backward)
+        digest = hashlib.sha256(
+            repr((kind, bool(closed), canonical)).encode("ascii")
+        ).hexdigest()[:16]
+        return f"{kind}-{digest}"
+
+    @staticmethod
+    def resample_edge_values(
+        points: np.ndarray,
+        normals: np.ndarray,
+        count: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        cumulative = np.concatenate(([0.0], np.cumsum(lengths)))
+        samples = np.linspace(0.0, cumulative[-1], count)
+        resampled_points = np.column_stack(
+            [np.interp(samples, cumulative, points[:, axis]) for axis in range(3)]
+        )
+        resampled_normals = np.column_stack(
+            [np.interp(samples, cumulative, normals[:, axis]) for axis in range(3)]
+        )
+        normal_lengths = np.linalg.norm(resampled_normals, axis=1)
+        valid = normal_lengths >= 1e-12
+        resampled_normals[valid] /= normal_lengths[valid, None]
+        resampled_normals[~valid] = np.array([0.0, 0.0, 1.0], dtype=float)
+        return resampled_points, resampled_normals
 
     def validate_mesh(
         self,
@@ -382,6 +857,52 @@ def automatic_stock_size_mm(asset: WorkpieceMesh) -> np.ndarray:
     return asset.size_mm + allowance * 2.0
 
 
+def serialize_weld_edges(asset: WorkpieceMesh) -> list[dict]:
+    kind_labels = {
+        "cad": "CAD edge",
+        "sharp": "Sharp mesh edge",
+        "boundary": "Mesh boundary",
+    }
+    return [
+        {
+            "id": edge.edge_id,
+            "label": f"Edge {index + 1}",
+            "kind": edge.kind,
+            "kindLabel": kind_labels.get(edge.kind, "Feature edge"),
+            "lengthMm": float(edge.length_mm),
+            "closed": bool(edge.closed),
+            "pointsMm": np.asarray(edge.points_mm, dtype=float).tolist(),
+        }
+        for index, edge in enumerate(asset.weld_edges)
+    ]
+
+
+def workpiece_preview_figure(asset: WorkpieceMesh) -> dict:
+    vertices = np.asarray(asset.vertices_mm, dtype=float)
+    faces = np.asarray(asset.faces, dtype=int)
+    return {
+        "workpieceLocalCoordinates": True,
+        "data": [
+            {
+                "type": "mesh3d",
+                "x": vertices[:, 0].tolist(),
+                "y": vertices[:, 1].tolist(),
+                "z": vertices[:, 2].tolist(),
+                "i": faces[:, 0].tolist(),
+                "j": faces[:, 1].tolist(),
+                "k": faces[:, 2].tolist(),
+                "color": "#8b949e",
+                "opacity": 0.58,
+                "flatshading": False,
+                "name": f"Workpiece: {asset.filename}",
+                "hovertemplate": f"{asset.filename}<extra></extra>",
+                "showlegend": False,
+            }
+        ],
+        "layout": {"scene": {"aspectmode": "data"}},
+    }
+
+
 def recommend_machining_tool(asset: WorkpieceMesh, operation: str) -> dict:
     positive_extents = asset.size_mm[asset.size_mm > 1e-6]
     feature_scale = float(np.min(positive_extents)) if len(positive_extents) else 10.0
@@ -447,6 +968,8 @@ class CadToolpathPlanner:
         tool_diameter_mm: float,
         welding_clearance_mm: float = DEFAULT_WELDING_CLEARANCE_MM,
         welding_standoff_mm: float = DEFAULT_WELDING_STANDOFF_MM,
+        weld_edge_id: str | None = None,
+        reverse_weld_edge: bool = False,
     ) -> tuple[list[list[float]], list[str], dict | None]:
         tool_diameter_mm = float(tool_diameter_mm)
         if mode != "welding" and (
@@ -464,6 +987,8 @@ class CadToolpathPlanner:
                 point_count,
                 welding_clearance_mm,
                 welding_standoff_mm,
+                weld_edge_id,
+                reverse_weld_edge,
             )
             warnings.extend(welding_warnings)
             poses = [frame_xyzabc(frame) for frame in frames]
@@ -503,6 +1028,8 @@ class CadToolpathPlanner:
         count: int,
         clearance_mm: float,
         standoff_mm: float,
+        weld_edge_id: str | None = None,
+        reverse_weld_edge: bool = False,
     ) -> tuple[list[np.ndarray], dict, list[str]]:
         clearance_mm = float(clearance_mm)
         standoff_mm = float(standoff_mm)
@@ -514,6 +1041,27 @@ class CadToolpathPlanner:
             raise ValueError(
                 f"Welding TCP standoff must be between 0 and {MAX_WELDING_STANDOFF_MM:g} mm."
             )
+
+        if operation == "seam_edge":
+            edge, samples = self.selected_weld_edge_samples(
+                weld_edge_id,
+                count,
+                reverse_weld_edge,
+            )
+            frames, report = self.collision_safe_welding_frames(
+                samples,
+                clearance_mm,
+                standoff_mm,
+            )
+            report.update(
+                {
+                    "strategy": "selected_edge",
+                    "weld_edge_id": edge.edge_id,
+                    "weld_edge_length_mm": float(edge.length_mm),
+                    "reversed": bool(reverse_weld_edge),
+                }
+            )
+            return frames, report, []
 
         if operation == "seam_contour":
             samples = self.section_samples(count, 0.5)
@@ -566,6 +1114,37 @@ class CadToolpathPlanner:
         raise WeldingCollisionError(
             "No collision-free welding seam could be generated on this workpiece. " + detail
         )
+
+    def selected_weld_edge_samples(
+        self,
+        weld_edge_id: str | None,
+        count: int,
+        reverse: bool = False,
+    ) -> tuple[WeldEdge, list[tuple[np.ndarray, np.ndarray]]]:
+        if not weld_edge_id:
+            raise ValueError(
+                "Select a workpiece edge before computing the selected-edge weld seam."
+            )
+        edge = next(
+            (candidate for candidate in self.asset.weld_edges if candidate.edge_id == weld_edge_id),
+            None,
+        )
+        if edge is None:
+            raise ValueError(
+                "The selected weld edge is not available on this imported workpiece."
+            )
+        points, normals = WorkpieceStore.resample_edge_values(
+            edge.points_mm,
+            edge.normals,
+            max(2, int(count)),
+        )
+        if reverse:
+            points = points[::-1]
+            normals = normals[::-1]
+        return edge, [
+            (np.asarray(point, dtype=float), self.normalize(normal))
+            for point, normal in zip(points, normals)
+        ]
 
     def linear_seam(
         self,
@@ -1658,6 +2237,12 @@ class Handler(BaseHTTPRequestHandler):
                     "sizeMm": [float(value) for value in asset.size_mm],
                     "vertices": int(len(asset.vertices_mm)),
                     "triangles": int(len(asset.faces)),
+                    "weldEdges": serialize_weld_edges(asset),
+                    "weldEdgeCountTotal": int(asset.weld_edge_count_total),
+                    "weldEdgesTruncated": bool(
+                        asset.weld_edge_count_total > len(asset.weld_edges)
+                    ),
+                    "previewFigure": workpiece_preview_figure(asset),
                     "stockSizeMm": [
                         float(value) for value in automatic_stock_size_mm(asset)
                     ],
@@ -1689,6 +2274,12 @@ class Handler(BaseHTTPRequestHandler):
             welding_standoff = float(
                 payload.get("weldingStandoffMm", DEFAULT_WELDING_STANDOFF_MM)
             )
+            weld_edge_id = payload.get("weldEdgeId")
+            if weld_edge_id is not None and not isinstance(weld_edge_id, str):
+                raise ValueError("weldEdgeId must be a string.")
+            reverse_weld_edge = payload.get("reverseWeldEdge", False)
+            if not isinstance(reverse_weld_edge, bool):
+                raise ValueError("reverseWeldEdge must be true or false.")
             planner = CadToolpathPlanner(asset)
             poses, warnings, collision_report = planner.generate(
                 mode,
@@ -1698,6 +2289,8 @@ class Handler(BaseHTTPRequestHandler):
                 tool_diameter,
                 welding_clearance,
                 welding_standoff,
+                weld_edge_id,
+                reverse_weld_edge,
             )
             recommendation = recommend_machining_tool(asset, operation)
             self.send_json(

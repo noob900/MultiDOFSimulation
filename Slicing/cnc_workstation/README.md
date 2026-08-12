@@ -52,6 +52,24 @@ files are tessellated locally with the OpenCascade bindings. The uploaded model 
 centered at its bounding-box center and stored only for the current server
 session.
 
+In **Welding** mode, imported parts also expose selectable weld edges. STEP
+imports use the model's original CAD edges, including sampled lines, arcs, and
+curves. STL has no CAD topology, so the importer exposes only open boundaries
+and sharp mesh creases instead of every triangle edge. Choose **Selected Part
+Edge**, click **Select edge in 3D**, and then click the highlighted edge on the
+part. The selected edge remains attached to the workpiece placement frame and
+can be reversed before Compute.
+
+To keep the 3D picker responsive, the viewer displays at most 750 detected
+edges and reports the full detected count when a model exceeds that limit. If
+the required seam is not in that displayed set, simplify or split the CAD part
+before import.
+
+The selected edge defines a single-part seam reference. A true butt, lap, or
+fillet joint between two independently positioned parts will require a future
+multi-part/edge-pair workflow. Always verify torch side, joint preparation,
+clearance, and the generated robot motion before using a program on equipment.
+
 `Workpiece XYZABC in WCS` places that model relative to robot-base WCS.
 Program start/end poses are workpiece-local and are transformed through this
 frame before IK. If no CAD model is imported, the fallback stock box uses the
@@ -105,7 +123,7 @@ with a path calculated from the imported surface:
 - **Machining:** 3D surface carving, surface milling, layered stock clearing,
   contour milling, and drilling cycles.
 - **Welding:** projected line seams, projected curved seams, and
-  surface-contour seams.
+  surface-contour seams, plus a user-selected STEP/STL feature edge.
 
 ### Welding Collision Guard
 

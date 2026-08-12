@@ -59,6 +59,12 @@ const state = {
   unitMode: 'metric',
   workpieceAssetId: null,
   workpieceFilename: null,
+  weldEdges: [],
+  weldEdgeCountTotal: 0,
+  weldEdgesTruncated: false,
+  selectedWeldEdgeId: null,
+  reverseWeldEdge: false,
+  weldEdgeSelectionActive: false,
   workpieceFrame: null,
   tcpFromFlange: null,
   surfaceFollowing: false,
@@ -140,7 +146,12 @@ Object.assign(els, {
   weldingStandoff: byId('weldingStandoff'),
   workpieceFile: byId('workpieceFile'),
   uploadWorkpiece: byId('uploadWorkpiece'),
-  workpieceStatus: byId('workpieceStatus')
+  workpieceStatus: byId('workpieceStatus'),
+  selectWeldEdge: byId('selectWeldEdge'),
+  clearWeldEdge: byId('clearWeldEdge'),
+  weldEdgeList: byId('weldEdgeList'),
+  reverseWeldEdge: byId('reverseWeldEdge'),
+  weldEdgeStatus: byId('weldEdgeStatus')
 });
 els.autoToolSelection = byId('autoToolSelection');
 els.autoStockSize = byId('autoStockSize');
@@ -193,7 +204,8 @@ function initializeCadViewer() {
   }
   cadViewer = new window.CadWorkcellViewer(els.realRobotViewer, {
     onTransform: handleCadTransform,
-    onSelectionChange: handleCadSelection
+    onSelectionChange: handleCadSelection,
+    onWeldEdgeSelection: handleWeldEdgeSelection
   });
   applyCadTransformSettings();
   refreshTransformReadout();
@@ -213,6 +225,7 @@ function setUnitMode(mode) {
   populateMaterials();
   applyDefaults();
   updateUnitLabels();
+  updateWeldEdgeUi();
   updateCadUnitControls();
   calculate();
   markProgramDirty('Units changed. Compute the robot program again.');
@@ -223,6 +236,9 @@ function setOperationMode(mode, resetTool = true) {
     return;
   }
   state.mode = mode;
+  if (mode !== 'welding') {
+    state.weldEdgeSelectionActive = false;
+  }
   els.operationMode.value = mode;
   document.querySelectorAll('[data-mode-panel]').forEach((panel) => {
     panel.hidden = panel.dataset.modePanel !== mode;
@@ -247,6 +263,8 @@ function setOperationMode(mode, resetTool = true) {
     : 'Machining cutter tip TCP';
   byId('computeText').textContent = welding ? 'Compute Welding Program' : 'Compute Machining Program';
   setPathOptions(mode);
+  applyWeldEdgesToViewer();
+  updateWeldEdgeUi();
   if (resetTool) {
     const preset = defaults[state.unitMode];
     setInputValues(tcpPoseInputs, welding ? preset.weldingTcp : preset.machiningTcp);
@@ -262,6 +280,7 @@ function setPathOptions(mode) {
   const options = mode === 'welding'
     ? [
         ['seam_line', 'Projected Line Seam'],
+        ['seam_edge', 'Selected Part Edge'],
         ['seam_curve', 'Projected Curved Seam'],
         ['seam_contour', 'Surface Contour Seam']
       ]
@@ -279,6 +298,138 @@ function setPathOptions(mode) {
     return option;
   }));
   els.pathType.value = options.some(([value]) => value === selected) ? selected : options[0][0];
+}
+
+function normalizeWeldEdges(edges) {
+  if (!Array.isArray(edges)) {
+    return [];
+  }
+  return edges
+    .filter((edge) => edge && edge.id != null && Array.isArray(edge.pointsMm) && edge.pointsMm.length >= 2)
+    .map((edge, index) => ({
+      id: String(edge.id),
+      label: String(edge.label || `Edge ${index + 1}`),
+      kind: String(edge.kind || 'feature'),
+      lengthMm: Number(edge.lengthMm),
+      closed: Boolean(edge.closed),
+      pointsMm: edge.pointsMm
+    }));
+}
+
+function selectedWeldEdge() {
+  return state.weldEdges.find((edge) => edge.id === state.selectedWeldEdgeId) || null;
+}
+
+function weldEdgeKindLabel(kind) {
+  if (kind === 'cad') {
+    return 'CAD edge';
+  }
+  if (kind === 'boundary') {
+    return 'mesh boundary';
+  }
+  if (kind === 'sharp') {
+    return 'sharp mesh edge';
+  }
+  return 'feature edge';
+}
+
+function applyWeldEdgesToViewer() {
+  cadViewer?.setWeldEdges(state.weldEdges, {
+    selectedEdgeId: state.selectedWeldEdgeId,
+    enabled: state.mode === 'welding' && state.weldEdgeSelectionActive,
+    visible: state.mode === 'welding'
+  });
+}
+
+function updateWeldEdgeUi() {
+  const available = state.mode === 'welding' && state.weldEdges.length > 0;
+  const selected = selectedWeldEdge();
+  const currentOptions = Array.from(els.weldEdgeList.options).slice(1).map((option) => option.value);
+  const optionIds = state.weldEdges.map((edge) => edge.id);
+  const unitChanged = els.weldEdgeList.dataset.unitMode !== state.unitMode;
+  if (
+    unitChanged ||
+    currentOptions.length !== optionIds.length ||
+    currentOptions.some((id, index) => id !== optionIds[index])
+  ) {
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = state.weldEdges.length ? 'Choose an edge...' : 'No detected edges';
+    const options = state.weldEdges.map((edge) => {
+      const option = document.createElement('option');
+      option.value = edge.id;
+      const length = Number.isFinite(edge.lengthMm) ? ` (${formatLengthFromMm(edge.lengthMm)})` : '';
+      option.textContent = `${edge.label}${length}`;
+      return option;
+    });
+    els.weldEdgeList.replaceChildren(placeholder, ...options);
+    els.weldEdgeList.dataset.unitMode = state.unitMode;
+  }
+  els.weldEdgeList.disabled = !available;
+  els.weldEdgeList.value = selected?.id || '';
+  els.selectWeldEdge.disabled = !available;
+  els.selectWeldEdge.classList.toggle('active', available && state.weldEdgeSelectionActive);
+  els.selectWeldEdge.setAttribute('aria-pressed', String(available && state.weldEdgeSelectionActive));
+  els.selectWeldEdge.textContent = state.weldEdgeSelectionActive ? 'Finish Selecting' : 'Select Edge in 3D';
+  els.clearWeldEdge.disabled = !selected;
+  els.reverseWeldEdge.disabled = !selected;
+  els.reverseWeldEdge.checked = Boolean(selected && state.reverseWeldEdge);
+
+  if (!state.workpieceAssetId) {
+    els.weldEdgeStatus.textContent = 'Import a STEP, STP, or STL part to detect selectable edges.';
+  } else if (!state.weldEdges.length) {
+    els.weldEdgeStatus.textContent = 'No selectable feature edges were found in this part.';
+  } else if (selected) {
+    const length = Number.isFinite(selected.lengthMm)
+      ? ` | ${formatLengthFromMm(selected.lengthMm)}`
+      : '';
+    const direction = state.reverseWeldEdge ? ' | reverse direction' : '';
+    els.weldEdgeStatus.textContent =
+      `${selected.label} selected | ${weldEdgeKindLabel(selected.kind)}${length}${direction}`;
+  } else if (state.weldEdgeSelectionActive) {
+    els.weldEdgeStatus.textContent =
+      `Click one of ${state.weldEdges.length.toLocaleString()} cyan edges in the 3D view.`;
+  } else if (state.weldEdgesTruncated) {
+    els.weldEdgeStatus.textContent =
+      `Showing ${state.weldEdges.length.toLocaleString()} of ` +
+      `${state.weldEdgeCountTotal.toLocaleString()} detected edges. Simplify the part if the seam is not listed.`;
+  } else {
+    els.weldEdgeStatus.textContent =
+      `${state.weldEdges.length.toLocaleString()} selectable edges found. Start 3D edge selection.`;
+  }
+}
+
+function setWeldEdgeSelection(active) {
+  state.weldEdgeSelectionActive = Boolean(active) &&
+    state.mode === 'welding' && state.weldEdges.length > 0;
+  cadViewer?.setWeldEdgeSelectionEnabled(state.weldEdgeSelectionActive);
+  updateWeldEdgeUi();
+}
+
+function handleWeldEdgeSelection(edgeId) {
+  const edge = state.weldEdges.find((candidate) => candidate.id === String(edgeId));
+  if (!edge) {
+    return;
+  }
+  state.selectedWeldEdgeId = edge.id;
+  state.reverseWeldEdge = false;
+  state.weldEdgeSelectionActive = false;
+  els.pathType.value = 'seam_edge';
+  cadViewer?.setSelectedWeldEdge(edge.id);
+  cadViewer?.setWeldEdgeSelectionEnabled(false);
+  updateWeldEdgeUi();
+  markProgramDirty(`${edge.label} selected as the weld seam. Compute the welding program.`);
+}
+
+function clearSelectedWeldEdge() {
+  if (!state.selectedWeldEdgeId) {
+    return;
+  }
+  state.selectedWeldEdgeId = null;
+  state.reverseWeldEdge = false;
+  cadViewer?.setSelectedWeldEdge(null);
+  updateWeldEdgeUi();
+  markProgramDirty('Weld seam selection cleared. Select an edge before computing this operation.');
 }
 
 function populateMaterials() {
@@ -446,6 +597,29 @@ function generateProgram() {
     !Number.isFinite(weldingStandoff) || weldingStandoff < 0
   );
 
+  if (els.pathType.value === 'seam_edge') {
+    const edge = selectedWeldEdge();
+    if (!state.workpieceAssetId || !edge) {
+      state.program = [];
+      state.surfaceFollowing = true;
+      state.collisionReport = null;
+      els.pathSummary.textContent = 'Select a detected edge on an imported part to define this weld seam.';
+      setRobotStatus('Select a weld edge in the 3D view before computing.', 'warning');
+      return false;
+    }
+    if (!workpiecePose || weldingSetupInvalid) {
+      setRobotStatus('Enter a valid workpiece pose, torch clearance, and TCP standoff.', 'error');
+      return false;
+    }
+    els.pathPoints.value = requestedPoints;
+    state.program = [];
+    state.surfaceFollowing = true;
+    state.collisionReport = null;
+    const edgeLength = Number.isFinite(edge.lengthMm) ? ` | ${formatLengthFromMm(edge.lengthMm)}` : '';
+    els.pathSummary.textContent = `${edge.label}${edgeLength} | Geometry-driven weld seam`;
+    return true;
+  }
+
   if (!start || !end || !workpiecePose || !Number.isFinite(width) || width <= 0 || weldingSetupInvalid) {
     setRobotStatus('Enter valid program poses, workpiece XYZABC, and path width.', 'error');
     return false;
@@ -500,6 +674,9 @@ async function generateCadProgram() {
   if (!workpiecePose) {
     throw new Error('Workpiece XYZABC must contain six valid values.');
   }
+  if (state.mode === 'welding' && els.pathType.value === 'seam_edge' && !selectedWeldEdge()) {
+    throw new Error('Select a weld edge in the 3D view before generating the selected-edge seam.');
+  }
   const diameter = numericValue(els.toolDiameter);
   if (state.mode === 'machining' && (!Number.isFinite(diameter) || diameter <= 0)) {
     throw new Error('Tool diameter must be greater than zero.');
@@ -521,6 +698,8 @@ async function generateCadProgram() {
       toolDiameterMm,
       weldingClearanceMm,
       weldingStandoffMm,
+      weldEdgeId: state.selectedWeldEdgeId,
+      reverseWeldEdge: state.reverseWeldEdge,
       autoToolSelection: els.autoToolSelection.checked
     })
   });
@@ -899,6 +1078,11 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
     state.liveComputePending = true;
     return false;
   }
+  if (state.mode === 'welding' && els.pathType.value === 'seam_edge' && !selectedWeldEdge()) {
+    setRobotStatus('Select a weld edge in the 3D view before computing.', 'warning');
+    setWeldEdgeSelection(true);
+    return false;
+  }
   if (!liveUpdate) {
     cancelScheduledLiveCompute();
   }
@@ -1060,16 +1244,46 @@ async function uploadWorkpiece() {
     }
     state.workpieceAssetId = payload.assetId;
     state.workpieceFilename = payload.filename;
+    state.weldEdges = normalizeWeldEdges(payload.weldEdges);
+    state.weldEdgeCountTotal = Math.max(
+      state.weldEdges.length,
+      Number(payload.weldEdgeCountTotal) || 0
+    );
+    state.weldEdgesTruncated = Boolean(
+      payload.weldEdgesTruncated || state.weldEdgeCountTotal > state.weldEdges.length
+    );
+    state.selectedWeldEdgeId = null;
+    state.reverseWeldEdge = false;
+    state.weldEdgeSelectionActive = state.mode === 'welding' && state.weldEdges.length > 0;
+    state.workpieceFrame = null;
     if (els.autoStockSize.checked) {
       applyAutomaticStock(payload.stockSizeMm || payload.sizeMm);
     }
     if (state.mode === 'machining' && els.autoToolSelection.checked) {
       applyToolRecommendation(payload.recommendedTool);
     }
+    const edgeSummary = state.weldEdges.length
+      ? ` | ${state.weldEdges.length.toLocaleString()}` +
+        `${state.weldEdgesTruncated ? ` of ${state.weldEdgeCountTotal.toLocaleString()}` : ''} weld edges`
+      : ' | no weld edges found';
     els.workpieceStatus.textContent =
-      `${payload.filename} | ${payload.triangles.toLocaleString()} triangles | ${payload.vertices.toLocaleString()} vertices`;
-    logMessage(`Imported ${payload.filename} (${payload.triangles.toLocaleString()} triangles).`);
+      `${payload.filename} | ${payload.triangles.toLocaleString()} triangles | ` +
+      `${payload.vertices.toLocaleString()} vertices${edgeSummary}`;
+    logMessage(
+      `Imported ${payload.filename} (${payload.triangles.toLocaleString()} triangles, ` +
+      `${state.weldEdges.length.toLocaleString()} selectable weld edges).`
+    );
     markProgramDirty('Workpiece imported. Compute to place it in the robot cell.');
+    if (payload.previewFigure) {
+      state.robotFrames = [];
+      state.figureFrameCount = 0;
+      state.playIndex = 0;
+      await renderRobotFigure(payload.previewFigure);
+      configureTimeline();
+    } else {
+      applyWeldEdgesToViewer();
+    }
+    setWeldEdgeSelection(state.weldEdgeSelectionActive);
     imported = true;
   } catch (error) {
     els.workpieceStatus.textContent = 'Import failed';
@@ -1094,7 +1308,14 @@ async function renderRobotFigure(figure) {
   state.animationRequestId += 1;
   const viewer = await waitForCadViewer();
   viewer.setFigure(figure, cadViewerContext(0));
-  viewer.selectTarget(els.editTarget.value, false);
+  viewer.setWeldEdges(state.weldEdges, {
+    selectedEdgeId: state.selectedWeldEdgeId,
+    enabled: state.mode === 'welding' && state.weldEdgeSelectionActive,
+    visible: state.mode === 'welding'
+  });
+  if (!state.weldEdgeSelectionActive) {
+    viewer.selectTarget(els.editTarget.value, false);
+  }
   applyCadTransformSettings();
   refreshTransformReadout();
 }
@@ -1339,11 +1560,13 @@ function scheduleLivePoseCompute(label, delay = 650) {
 
 function markProgramDirty(message = 'Program changed. Press Compute to update IK and simulation.') {
   state.programRevision += 1;
-  generateProgram();
+  const validProgram = generateProgram();
   state.collisionReport = null;
   state.dirty = true;
   pausePlayback();
-  setRobotStatus(message, 'warning');
+  if (validProgram) {
+    setRobotStatus(message, 'warning');
+  }
 }
 
 function resetSimulation() {
@@ -1367,6 +1590,9 @@ function resetSimulation() {
   state.playIndex = 0;
   state.workpieceFrame = null;
   state.tcpFromFlange = null;
+  state.selectedWeldEdgeId = null;
+  state.reverseWeldEdge = false;
+  state.weldEdgeSelectionActive = false;
   state.collisionReport = null;
   state.dirty = true;
   stopPlayback(false);
@@ -1376,6 +1602,7 @@ function resetSimulation() {
   els.programBody.replaceChildren();
   byId('frameOriginsBody').replaceChildren();
   clearRobotFigure();
+  setWeldEdgeSelection(false);
   generateProgram();
   setRobotStatus(`Default ${state.mode} program loaded. Press Compute Robot Program.`, 'warning');
   logMessage(`Simulation inputs reset to the default ${state.mode} operation.`);
@@ -1488,6 +1715,8 @@ function exportJson() {
           gas_flow: numericValue(els.gasFlow),
           torch_clearance: numericValue(els.weldingClearance),
           tcp_standoff: numericValue(els.weldingStandoff),
+          weld_edge_id: state.selectedWeldEdgeId,
+          reverse_weld_edge: state.reverseWeldEdge,
           arc_power_kw: Number(byId('arcPower').textContent),
           heat_input_kj_mm: Number(byId('heatInput').textContent),
           deposition_rate_kg_h: Number(byId('depositionRate').textContent)
@@ -1624,6 +1853,29 @@ els.transformSpace.addEventListener('change', applyCadTransformSettings);
 els.transformSnap.addEventListener('change', applyCadTransformSettings);
 
 els.operationMode.addEventListener('change', () => setOperationMode(els.operationMode.value));
+els.selectWeldEdge.addEventListener('click', () => {
+  setWeldEdgeSelection(!state.weldEdgeSelectionActive);
+});
+els.clearWeldEdge.addEventListener('click', clearSelectedWeldEdge);
+els.weldEdgeList.addEventListener('change', () => {
+  if (els.weldEdgeList.value) {
+    handleWeldEdgeSelection(els.weldEdgeList.value);
+  } else {
+    clearSelectedWeldEdge();
+  }
+});
+els.reverseWeldEdge.addEventListener('change', () => {
+  state.reverseWeldEdge = Boolean(els.reverseWeldEdge.checked && selectedWeldEdge());
+  updateWeldEdgeUi();
+  markProgramDirty('Weld direction changed. Compute the welding program again.');
+});
+els.pathType.addEventListener('change', () => {
+  if (state.mode === 'welding' && els.pathType.value === 'seam_edge' && !selectedWeldEdge()) {
+    setWeldEdgeSelection(true);
+  } else if (els.pathType.value !== 'seam_edge') {
+    setWeldEdgeSelection(false);
+  }
+});
 els.material.addEventListener('change', applyMaterialPreset);
 byId('calculate').addEventListener('click', calculate);
 byId('resetCalculator').addEventListener('click', resetCalculator);

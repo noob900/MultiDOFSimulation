@@ -306,8 +306,135 @@ async function main() {
         "document.getElementById('operationMode').dispatchEvent(new Event('change'));",
       awaitPromise: true
     });
+
+    const edgePickEvaluation = await send('Runtime.evaluate', {
+      expression: `(() => {
+        document.getElementById('realRobotViewer').scrollIntoView({block: 'center'});
+        document.getElementById('selectWeldEdge').click();
+        cadViewer.editRoots.workpiece?.updateMatrixWorld(true);
+        cadViewer.camera.updateMatrixWorld(true);
+        const rect = cadViewer.renderer.domElement.getBoundingClientRect();
+        for (const line of cadViewer.weldEdgeObjects) {
+          const positions = line.geometry.getAttribute('position');
+          for (let index = 0; index < positions.count - 1; index += 1) {
+            const start = cadViewer.camera.position.clone().set(
+              positions.getX(index), positions.getY(index), positions.getZ(index)
+            );
+            const end = cadViewer.camera.position.clone().set(
+              positions.getX(index + 1), positions.getY(index + 1), positions.getZ(index + 1)
+            );
+            for (const progress of [0, 0.25, 0.5, 0.75, 1]) {
+              const world = start.clone().lerp(end, progress);
+              line.localToWorld(world);
+              const projected = world.clone().project(cadViewer.camera);
+              if (projected.z < -1 || projected.z > 1) continue;
+              const clientX = rect.left + (projected.x + 1) * rect.width * 0.5;
+              const clientY = rect.top + (1 - projected.y) * rect.height * 0.5;
+              if (
+                clientX < Math.max(0, rect.left) || clientX > Math.min(window.innerWidth, rect.right) ||
+                clientY < Math.max(0, rect.top) || clientY > Math.min(window.innerHeight, rect.bottom)
+              ) continue;
+              cadViewer.updatePointerFromEvent({clientX, clientY});
+              const hitId = cadViewer.pickWeldEdgeAtCurrentPointer();
+              if (hitId === line.userData.weldEdgeId) {
+                return JSON.stringify({
+                  x: clientX,
+                  y: clientY,
+                  edgeId: hitId,
+                  edgeCount: state.weldEdges.length,
+                  selectionActive: state.weldEdgeSelectionActive,
+                  gizmoDetached: cadViewer.transformControls.object === undefined
+                });
+              }
+            }
+          }
+        }
+        return JSON.stringify({edgeId: null, edgeCount: state.weldEdges.length});
+      })()`,
+      returnByValue: true
+    });
+    const edgePick = JSON.parse(edgePickEvaluation.result.value);
+    if (!edgePick.edgeId || edgePick.edgeCount < 1 || !edgePick.selectionActive || !edgePick.gizmoDetached) {
+      throw new Error(`No visible selectable weld edge was found: ${JSON.stringify(edgePick)}`);
+    }
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', {
+        type,
+        x: edgePick.x,
+        y: edgePick.y,
+        button: type === 'mouseMoved' ? 'none' : 'left',
+        buttons: type === 'mousePressed' ? 1 : 0,
+        clickCount: type === 'mouseMoved' ? 0 : 1
+      });
+    }
+    await waitForEvaluation(
+      send,
+      `state.selectedWeldEdgeId === ${JSON.stringify(edgePick.edgeId)} && ` +
+        "document.getElementById('pathType').value === 'seam_edge'",
+      'Clicking a highlighted workpiece edge did not select it as the weld seam.'
+    );
+    const selectedEdgeEvaluation = await send('Runtime.evaluate', {
+      expression: `(() => {
+        const selectedLine = cadViewer.weldEdgeObjects.find(
+          (line) => line.userData.weldEdgeId === state.selectedWeldEdgeId
+        );
+        const reverse = document.getElementById('reverseWeldEdge');
+        reverse.checked = true;
+        reverse.dispatchEvent(new Event('change', {bubbles: true}));
+        return JSON.stringify({
+          selectedEdgeId: state.selectedWeldEdgeId,
+          operation: document.getElementById('pathType').value,
+          reverse: state.reverseWeldEdge,
+          selectedColor: selectedLine?.material.color.getHexString(),
+          status: document.getElementById('weldEdgeStatus').textContent
+        });
+      })()`,
+      returnByValue: true
+    });
+    const selectedEdge = JSON.parse(selectedEdgeEvaluation.result.value);
+    if (
+      selectedEdge.selectedEdgeId !== edgePick.edgeId ||
+      selectedEdge.operation !== 'seam_edge' ||
+      selectedEdge.reverse !== true ||
+      selectedEdge.selectedColor !== 'ff6b16' ||
+      !selectedEdge.status.includes('reverse direction')
+    ) {
+      throw new Error(`Weld edge selection controls failed: ${JSON.stringify(selectedEdge)}`);
+    }
     await send('Runtime.evaluate', {
-      expression: 'computeRobotProgram()',
+      expression: 'generateCadProgram()',
+      awaitPromise: true,
+      returnByValue: true
+    });
+    const selectedGenerationEvaluation = await send('Runtime.evaluate', {
+      expression: `JSON.stringify({
+        poses: state.program.length,
+        collisionStatus: state.collisionReport?.status,
+        strategy: state.collisionReport?.strategy,
+        edgeId: state.collisionReport?.weld_edge_id,
+        reversed: state.collisionReport?.reversed,
+        selectedEdgeId: state.selectedWeldEdgeId,
+        operation: document.getElementById('pathType').value
+      })`,
+      returnByValue: true
+    });
+    const selectedGeneration = JSON.parse(selectedGenerationEvaluation.result.value);
+    if (
+      selectedGeneration.poses < 2 ||
+      selectedGeneration.collisionStatus !== 'clear' ||
+      selectedGeneration.strategy !== 'selected_edge' ||
+      selectedGeneration.edgeId !== edgePick.edgeId ||
+      selectedGeneration.reversed !== true ||
+      selectedGeneration.selectedEdgeId !== edgePick.edgeId ||
+      selectedGeneration.operation !== 'seam_edge'
+    ) {
+      throw new Error(`Selected-edge CAD path generation failed: ${JSON.stringify(selectedGeneration)}`);
+    }
+    await send('Runtime.evaluate', {
+      expression:
+        "document.getElementById('pathType').value='seam_line';" +
+        "document.getElementById('pathType').dispatchEvent(new Event('change',{bubbles:true}));" +
+        'computeRobotProgram()',
       awaitPromise: true,
       returnByValue: true
     });
@@ -329,6 +456,13 @@ async function main() {
         collisionCheckedFrames: state.metrics?.collision_checked_frames,
         requestedClearance: Number(document.getElementById('weldingClearance').value),
         standoff: Number(document.getElementById('weldingStandoff').value),
+        operation: document.getElementById('pathType').value,
+        selectedEdgeId: state.selectedWeldEdgeId,
+        reverseWeldEdge: state.reverseWeldEdge,
+        edgeObjects: cadViewer.weldEdgeObjects.length,
+        selectedEdgeVisible: cadViewer.weldEdgeObjects.some(
+          (line) => line.userData.weldEdgeId === state.selectedWeldEdgeId && line.visible
+        ),
         clearanceMetric: document.getElementById('metricToolClearance').textContent,
         tcpPose: readValues(tcpPoseInputs),
         frameOriginRows: document.querySelectorAll('#frameOriginsBody tr').length,
@@ -350,6 +484,11 @@ async function main() {
       weldingResult.minimumToolClearance < weldingResult.requestedClearance ||
       weldingResult.collisionCheckedFrames < 1 ||
       weldingResult.standoff <= 0 ||
+      weldingResult.operation !== 'seam_line' ||
+      weldingResult.selectedEdgeId !== edgePick.edgeId ||
+      weldingResult.reverseWeldEdge !== true ||
+      weldingResult.edgeObjects < 1 ||
+      weldingResult.selectedEdgeVisible !== true ||
       !weldingResult.clearanceMetric.includes('mm') ||
       weldingResult.tcpPose.length !== 6 ||
       weldingResult.frameOriginRows !== 4 ||
@@ -397,6 +536,8 @@ async function main() {
       machining: result,
       imported: importedResult,
       liveImported: liveImportedResult,
+      selectedEdge,
+      selectedGeneration,
       welding: weldingResult
     }));
     console.log(`SCREENSHOT=${screenshotPath}`);

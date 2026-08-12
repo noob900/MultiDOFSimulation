@@ -559,6 +559,91 @@ button:focus-visible {
   margin: 0;
 }
 
+.weld-edge-picker {
+  margin: 0 0 12px;
+  padding: 10px;
+  border: 1px solid #b8d6d2;
+  border-radius: 5px;
+  background: #f1faf8;
+}
+
+.weld-edge-picker-head,
+.weld-edge-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+}
+
+.weld-edge-picker-head .subhead {
+  margin: 0;
+}
+
+.edge-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.edge-legend i {
+  display: inline-block;
+  width: 18px;
+  height: 3px;
+  border-radius: 2px;
+  background: #00a9bd;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9);
+}
+
+.weld-edge-help {
+  margin: 7px 0 9px;
+  color: #52646c;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.weld-edge-list-label {
+  gap: 4px;
+  margin-bottom: 8px;
+  color: #52646c;
+  font-size: 9px;
+}
+
+.weld-edge-list-label select {
+  min-height: 32px;
+  font-size: 11px;
+}
+
+.weld-edge-actions {
+  justify-content: flex-start;
+}
+
+.weld-edge-actions .button:first-child {
+  flex: 1;
+}
+
+.weld-edge-actions .button.active {
+  border-color: #008fa2;
+  background: #d6f4f7;
+  color: #006775;
+}
+
+.weld-edge-reverse {
+  margin-top: 9px;
+}
+
+.weld-edge-status {
+  min-height: 29px;
+  margin: 8px 0 0;
+  padding-top: 7px;
+  border-top: 1px solid rgba(8, 127, 115, 0.18);
+  color: #356068;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
 .check-list {
   display: grid;
   gap: 8px;
@@ -723,6 +808,10 @@ button:focus-visible {
   height: 100%;
   outline: 0;
   touch-action: none;
+}
+
+.cad-canvas.edge-selection-active {
+  cursor: crosshair;
 }
 
 .viewer-placeholder {

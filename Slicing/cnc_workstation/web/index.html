@@ -374,6 +374,38 @@
                   <button type="button" class="button compact" id="uploadWorkpiece">Import Workpiece</button>
                   <span class="asset-status" id="workpieceStatus">Using stock box</span>
                 </div>
+                <div class="weld-edge-picker" data-welding-only hidden>
+                  <div class="weld-edge-picker-head">
+                    <span class="subhead">Weld Seam Edge</span>
+                    <span class="edge-legend" aria-hidden="true"><i></i> Selectable edge</span>
+                  </div>
+                  <p class="weld-edge-help">
+                    Pick an edge directly on the imported part. Drag the empty view to orbit; click an edge to use it as the weld seam.
+                  </p>
+                  <label class="weld-edge-list-label">
+                    Edge list
+                    <select id="weldEdgeList" aria-label="Choose a detected weld edge" disabled>
+                      <option value="">No detected edges</option>
+                    </select>
+                  </label>
+                  <div class="weld-edge-actions">
+                    <button
+                      type="button"
+                      class="button compact"
+                      id="selectWeldEdge"
+                      aria-pressed="false"
+                      disabled
+                    >Select Edge in 3D</button>
+                    <button type="button" class="button compact" id="clearWeldEdge" disabled>Clear</button>
+                  </div>
+                  <label class="check-row weld-edge-reverse">
+                    <input id="reverseWeldEdge" type="checkbox" disabled>
+                    Reverse weld direction
+                  </label>
+                  <p class="weld-edge-status" id="weldEdgeStatus" role="status" aria-live="polite">
+                    Import a STEP, STP, or STL part to detect selectable edges.
+                  </p>
+                </div>
                 <p class="subhead">Workpiece XYZABC in WCS</p>
                 <div class="pose-grid">
                   <label>X<input id="workpieceX" type="number" step="1"></label>
