@@ -208,6 +208,7 @@ class CadWorkcellViewer {
     this.weldEdgeSelectionEnabled = false;
     this.weldEdgesVisible = true;
     this.weldEdgeModelDiagonal = 100;
+    this.weldEdgeDepthTolerance = 0.1;
     this.pointerStart = null;
     this.gizmoGesture = false;
     this.hasFitCamera = false;
@@ -227,7 +228,16 @@ class CadWorkcellViewer {
     this.emptyState = document.createElement('div');
     this.emptyState.className = 'viewer-placeholder cad-empty-state';
     this.emptyState.textContent = 'The KUKA robot cell will appear here after IK is computed.';
-    this.container.replaceChildren(this.renderer.domElement, this.emptyState);
+    this.weldEdgeHint = document.createElement('div');
+    this.weldEdgeHint.className = 'weld-edge-viewer-hint';
+    this.weldEdgeHint.setAttribute('role', 'status');
+    this.weldEdgeHint.textContent = 'Edge picking is active — click a bright cyan edge or curve.';
+    this.weldEdgeHint.hidden = true;
+    this.container.replaceChildren(
+      this.renderer.domElement,
+      this.emptyState,
+      this.weldEdgeHint
+    );
 
     this.content = new THREE.Group();
     this.content.name = 'workcell-content';
@@ -714,7 +724,8 @@ class CadWorkcellViewer {
     }
     const movement = Math.hypot(event.clientX - this.pointerStart[0], event.clientY - this.pointerStart[1]);
     this.pointerStart = null;
-    if (movement > 4) {
+    const movementTolerance = event.pointerType === 'touch' ? 12 : 8;
+    if (movement > movementTolerance) {
       return;
     }
     if (!this.updatePointerFromEvent(event)) {
@@ -789,9 +800,9 @@ class CadWorkcellViewer {
       const geometry = new THREE.BufferGeometry().setFromPoints(points);
       geometry.computeBoundingSphere();
       const material = new THREE.LineBasicMaterial({
-        color: '#00a9bd',
+        color: '#00e5ff',
         transparent: true,
-        opacity: 0.72,
+        opacity: 1,
         depthTest: true,
         depthWrite: false
       });
@@ -810,6 +821,9 @@ class CadWorkcellViewer {
       : Math.max(0.1, edgeBounds.getSize(new THREE.Vector3()).length());
     this.updateWeldEdgeAppearance();
     root.updateMatrixWorld(true);
+    if (this.weldEdgeSelectionEnabled) {
+      this.focusWeldEdges();
+    }
     this.render();
   }
 
@@ -825,8 +839,10 @@ class CadWorkcellViewer {
         ? '3D workcell. Weld edge selection is active; click a highlighted edge.'
         : 'Interactive 3D robot workcell.'
     );
+    this.weldEdgeHint.hidden = !this.weldEdgeSelectionEnabled;
     if (this.weldEdgeSelectionEnabled) {
       this.transformControls.detach();
+      this.focusWeldEdges();
     } else {
       this.setHoveredWeldEdge(null, false);
       const root = this.editRoots[this.selectedTarget];
@@ -865,9 +881,40 @@ class CadWorkcellViewer {
       line.visible = this.weldEdgesVisible && (
         this.weldEdgeSelectionEnabled || selected
       );
-      line.material.color.set(selected ? '#ff6b16' : hovered ? '#f4bf31' : '#00a9bd');
-      line.material.opacity = selected ? 1 : hovered ? 0.95 : 0.72;
+      line.material.color.set(selected ? '#ff6b16' : hovered ? '#ffe04a' : '#00e5ff');
+      line.material.opacity = 1;
     });
+  }
+
+  focusWeldEdges() {
+    if (!this.weldEdgeGroup || !this.weldEdgeObjects.length) {
+      return;
+    }
+    this.weldEdgeGroup.updateMatrixWorld(true);
+    const bounds = new THREE.Box3();
+    this.weldEdgeObjects.forEach((line) => bounds.expandByObject(line, true));
+    if (bounds.isEmpty()) {
+      return;
+    }
+    const center = bounds.getCenter(new THREE.Vector3());
+    const size = bounds.getSize(new THREE.Vector3());
+    const radius = Math.max(size.length() * 0.5, 5);
+    let direction = this.camera.position.clone().sub(this.orbitControls.target);
+    if (direction.lengthSq() < EPSILON) {
+      direction.set(1.05, -1.25, 0.82);
+    }
+    direction.normalize();
+    const halfFov = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
+    const distance = Math.max(
+      this.orbitControls.minDistance,
+      radius / Math.max(Math.sin(halfFov), 0.1) * 1.35
+    );
+    this.orbitControls.target.copy(center);
+    this.camera.position.copy(center).add(direction.multiplyScalar(distance));
+    this.camera.near = Math.max(0.05, distance / 5000);
+    this.camera.far = Math.max(10000, distance * 30);
+    this.camera.updateProjectionMatrix();
+    this.orbitControls.update();
   }
 
   updatePointerFromEvent(event) {
@@ -882,12 +929,8 @@ class CadWorkcellViewer {
     const worldPerPixel = 2 * distance * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5)) / rect.height;
     const diagonal = this.weldEdgeModelDiagonal;
     const minimumThreshold = Math.max(0.03, diagonal * 0.0005);
-    const maximumThreshold = Math.max(0.15, diagonal * 0.015);
-    this.raycaster.params.Line.threshold = THREE.MathUtils.clamp(
-      worldPerPixel * 6,
-      minimumThreshold,
-      maximumThreshold
-    );
+    this.raycaster.params.Line.threshold = Math.max(worldPerPixel * 12, minimumThreshold);
+    this.weldEdgeDepthTolerance = Math.max(diagonal * 0.0001, worldPerPixel * 1.5);
     return true;
   }
 
@@ -904,7 +947,7 @@ class CadWorkcellViewer {
       }
     });
     const surfaceHit = this.raycaster.intersectObjects(workpieceMeshes, false)[0];
-    const visibilityTolerance = Math.max(0.1, this.raycaster.params.Line.threshold * 1.5);
+    const visibilityTolerance = this.weldEdgeDepthTolerance;
     const visibleHit = edgeHits.find((hit) => (
       !surfaceHit || hit.distance <= surfaceHit.distance + visibilityTolerance
     ));

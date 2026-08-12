@@ -307,10 +307,51 @@ async function main() {
       awaitPromise: true
     });
 
+    const edgeButtonEvaluation = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        document.getElementById('pathType').value = 'seam_edge';
+        document.getElementById('pathType').dispatchEvent(new Event('change', {bubbles: true}));
+        await computeRobotProgram();
+        const inactiveAfterCompute = !state.weldEdgeSelectionActive;
+        document.getElementById('realRobotViewer').scrollIntoView({block: 'center'});
+        const button = document.getElementById('viewportSelectWeldEdge');
+        const rect = button.getBoundingClientRect();
+        const x = rect.left + rect.width * 0.5;
+        const y = rect.top + rect.height * 0.5;
+        const topElement = document.elementFromPoint(x, y);
+        return JSON.stringify({
+          x,
+          y,
+          inactiveAfterCompute,
+          visible: rect.width > 0 && rect.height > 0 && x >= 0 && x <= innerWidth && y >= 0 &&
+            y <= innerHeight && (topElement === button || button.contains(topElement))
+        });
+      })()`,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    const edgeButton = JSON.parse(edgeButtonEvaluation.result.value);
+    if (!edgeButton.inactiveAfterCompute || !edgeButton.visible) {
+      throw new Error(`Viewport edge picker is not directly usable: ${JSON.stringify(edgeButton)}`);
+    }
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', {
+        type,
+        x: edgeButton.x,
+        y: edgeButton.y,
+        button: type === 'mouseMoved' ? 'none' : 'left',
+        buttons: type === 'mousePressed' ? 1 : 0,
+        clickCount: type === 'mouseMoved' ? 0 : 1
+      });
+    }
+    await waitForEvaluation(
+      send,
+      'state.weldEdgeSelectionActive === true',
+      'Clicking the visible viewport control did not start edge picking.'
+    );
+
     const edgePickEvaluation = await send('Runtime.evaluate', {
       expression: `(() => {
-        document.getElementById('realRobotViewer').scrollIntoView({block: 'center'});
-        document.getElementById('selectWeldEdge').click();
         cadViewer.editRoots.workpiece?.updateMatrixWorld(true);
         cadViewer.camera.updateMatrixWorld(true);
         const rect = cadViewer.renderer.domElement.getBoundingClientRect();
@@ -323,28 +364,48 @@ async function main() {
             const end = cadViewer.camera.position.clone().set(
               positions.getX(index + 1), positions.getY(index + 1), positions.getZ(index + 1)
             );
-            for (const progress of [0, 0.25, 0.5, 0.75, 1]) {
+            const projectedStart = start.clone();
+            const projectedEnd = end.clone();
+            line.localToWorld(projectedStart);
+            line.localToWorld(projectedEnd);
+            projectedStart.project(cadViewer.camera);
+            projectedEnd.project(cadViewer.camera);
+            const segmentX = (projectedEnd.x - projectedStart.x) * rect.width * 0.5;
+            const segmentY = -(projectedEnd.y - projectedStart.y) * rect.height * 0.5;
+            const screenLength = Math.hypot(segmentX, segmentY);
+            if (screenLength < 1) continue;
+            const normalX = -segmentY / screenLength;
+            const normalY = segmentX / screenLength;
+            for (const progress of [0.2, 0.5, 0.8]) {
               const world = start.clone().lerp(end, progress);
               line.localToWorld(world);
               const projected = world.clone().project(cadViewer.camera);
               if (projected.z < -1 || projected.z > 1) continue;
-              const clientX = rect.left + (projected.x + 1) * rect.width * 0.5;
-              const clientY = rect.top + (1 - projected.y) * rect.height * 0.5;
-              if (
-                clientX < Math.max(0, rect.left) || clientX > Math.min(window.innerWidth, rect.right) ||
-                clientY < Math.max(0, rect.top) || clientY > Math.min(window.innerHeight, rect.bottom)
-              ) continue;
-              cadViewer.updatePointerFromEvent({clientX, clientY});
-              const hitId = cadViewer.pickWeldEdgeAtCurrentPointer();
-              if (hitId === line.userData.weldEdgeId) {
-                return JSON.stringify({
-                  x: clientX,
-                  y: clientY,
-                  edgeId: hitId,
-                  edgeCount: state.weldEdges.length,
-                  selectionActive: state.weldEdgeSelectionActive,
-                  gizmoDetached: cadViewer.transformControls.object === undefined
-                });
+              const baseClientX = rect.left + (projected.x + 1) * rect.width * 0.5;
+              const baseClientY = rect.top + (1 - projected.y) * rect.height * 0.5;
+              for (const offsetPixels of [8, -8, 6, -6]) {
+                const clientX = baseClientX + normalX * offsetPixels;
+                const clientY = baseClientY + normalY * offsetPixels;
+                if (
+                  clientX < Math.max(0, rect.left) || clientX > Math.min(window.innerWidth, rect.right) ||
+                  clientY < Math.max(0, rect.top) || clientY > Math.min(window.innerHeight, rect.bottom)
+                ) continue;
+                cadViewer.updatePointerFromEvent({clientX, clientY});
+                const hitId = cadViewer.pickWeldEdgeAtCurrentPointer();
+                if (hitId === line.userData.weldEdgeId) {
+                  return JSON.stringify({
+                    x: clientX,
+                    y: clientY,
+                    offsetPixels: Math.abs(offsetPixels),
+                    edgeId: hitId,
+                    edgeCount: state.weldEdges.length,
+                    selectionActive: state.weldEdgeSelectionActive,
+                    gizmoDetached: cadViewer.transformControls.object === undefined,
+                    hintVisible: !cadViewer.weldEdgeHint.hidden,
+                    viewportButtonActive: document.getElementById('viewportSelectWeldEdge')
+                      .classList.contains('active')
+                  });
+                }
               }
             }
           }
@@ -354,17 +415,43 @@ async function main() {
       returnByValue: true
     });
     const edgePick = JSON.parse(edgePickEvaluation.result.value);
-    if (!edgePick.edgeId || edgePick.edgeCount < 1 || !edgePick.selectionActive || !edgePick.gizmoDetached) {
+    if (
+      !edgePick.edgeId || edgePick.edgeCount < 1 || !edgePick.selectionActive ||
+      !edgePick.gizmoDetached || !edgePick.hintVisible || !edgePick.viewportButtonActive ||
+      edgePick.offsetPixels < 6
+    ) {
       throw new Error(`No visible selectable weld edge was found: ${JSON.stringify(edgePick)}`);
     }
-    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: edgePick.x,
+      y: edgePick.y,
+      button: 'none',
+      buttons: 0,
+      clickCount: 0
+    });
+    await waitForEvaluation(
+      send,
+      `cadViewer.hoveredWeldEdgeId === ${JSON.stringify(edgePick.edgeId)}`,
+      'The realistically offset edge pointer did not produce a hover target.'
+    );
+    const hoveredEdgeEvaluation = await send('Runtime.evaluate', {
+      expression: `cadViewer.weldEdgeObjects.find(
+        (line) => line.userData.weldEdgeId === ${JSON.stringify(edgePick.edgeId)}
+      )?.material.color.getHexString()`,
+      returnByValue: true
+    });
+    if (hoveredEdgeEvaluation.result.value !== 'ffe04a') {
+      throw new Error(`Hovered weld edge was not visibly highlighted: ${hoveredEdgeEvaluation.result.value}`);
+    }
+    for (const type of ['mousePressed', 'mouseReleased']) {
       await send('Input.dispatchMouseEvent', {
         type,
         x: edgePick.x,
         y: edgePick.y,
-        button: type === 'mouseMoved' ? 'none' : 'left',
+        button: 'left',
         buttons: type === 'mousePressed' ? 1 : 0,
-        clickCount: type === 'mouseMoved' ? 0 : 1
+        clickCount: 1
       });
     }
     await waitForEvaluation(
@@ -400,6 +487,22 @@ async function main() {
       !selectedEdge.status.includes('reverse direction')
     ) {
       throw new Error(`Weld edge selection controls failed: ${JSON.stringify(selectedEdge)}`);
+    }
+    const selectionFinishedEvaluation = await send('Runtime.evaluate', {
+      expression: `JSON.stringify({
+        selectionActive: state.weldEdgeSelectionActive,
+        hintHidden: cadViewer.weldEdgeHint.hidden,
+        gizmoAttached: cadViewer.transformControls.object?.name === 'workpiece-placement-root'
+      })`,
+      returnByValue: true
+    });
+    const selectionFinished = JSON.parse(selectionFinishedEvaluation.result.value);
+    if (
+      selectionFinished.selectionActive ||
+      !selectionFinished.hintHidden ||
+      !selectionFinished.gizmoAttached
+    ) {
+      throw new Error(`Edge picking did not finish cleanly: ${JSON.stringify(selectionFinished)}`);
     }
     await send('Runtime.evaluate', {
       expression: 'generateCadProgram()',

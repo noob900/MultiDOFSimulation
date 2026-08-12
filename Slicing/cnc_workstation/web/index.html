@@ -393,6 +393,7 @@
                       type="button"
                       class="button compact"
                       id="selectWeldEdge"
+                      aria-label="Pick a weld edge in the 3D view"
                       aria-pressed="false"
                       disabled
                     >Select Edge in 3D</button>
@@ -505,6 +506,18 @@
                     <option value="normal">5 mm / 5 deg</option>
                     <option value="coarse">10 mm / 15 deg</option>
                   </select>
+                </div>
+                <div class="toolbar weld-edge-viewport-toolbar" data-welding-only hidden>
+                  <span class="toolbar-label">Weld seam</span>
+                  <button
+                    type="button"
+                    class="button compact"
+                    id="viewportSelectWeldEdge"
+                    aria-label="Pick a weld edge in the 3D view"
+                    aria-pressed="false"
+                    disabled
+                  >Zoom &amp; Pick Edge</button>
+                  <span class="viewport-edge-readout" id="viewportWeldEdgeReadout">Import a part first</span>
                 </div>
               </div>
               <span class="transform-readout" id="transformReadout">Workpiece XYZABC</span>

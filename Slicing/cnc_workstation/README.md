@@ -55,10 +55,11 @@ session.
 In **Welding** mode, imported parts also expose selectable weld edges. STEP
 imports use the model's original CAD edges, including sampled lines, arcs, and
 curves. STL has no CAD topology, so the importer exposes only open boundaries
-and sharp mesh creases instead of every triangle edge. Choose **Selected Part
-Edge**, click **Select edge in 3D**, and then click the highlighted edge on the
-part. The selected edge remains attached to the workpiece placement frame and
-can be reversed before Compute.
+and sharp mesh creases instead of every triangle edge. Choose **Existing CAD
+Edge / Curve**, click **Zoom & Pick Edge** above the 3D view, and then click a
+bright cyan edge on the focused part. The selected edge turns orange, remains
+attached to the workpiece placement frame, and can be reversed before Compute.
+The **Edge list** in Workpiece Setup provides a keyboard-accessible fallback.
 
 To keep the 3D picker responsive, the viewer displays at most 750 detected
 edges and reports the full detected count when a model exceeds that limit. If
