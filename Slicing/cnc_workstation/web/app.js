@@ -85,9 +85,6 @@ const state = {
   uploadInFlight: false,
   computeInFlight: false,
   activeCompute: null,
-  liveComputeTimer: null,
-  liveComputePending: false,
-  liveUpdateLabel: 'Pose',
   dirty: true,
   metrics: null,
   messages: []
@@ -171,7 +168,14 @@ const workpiecePoseInputs = poseAxes.map((axis) => byId(`workpiece${axis}`));
 const tcpPoseInputs = poseAxes.map((axis) => byId(`tcp${axis}`));
 const stockSizeInputs = ['X', 'Y', 'Z'].map((axis) => byId(`stockSize${axis}`));
 const simulationInputs = [
+  els.material,
   els.toolType,
+  els.toolDiameter,
+  els.flutes,
+  els.cuttingSpeed,
+  els.chipLoad,
+  els.axialDepth,
+  els.radialDepth,
   els.pathType,
   els.pathPoints,
   els.pathPasses,
@@ -180,12 +184,22 @@ const simulationInputs = [
   els.weldingStandoff,
   els.autoToolSelection,
   els.autoStockSize,
+  els.weldingProcess,
+  els.weldingMaterial,
+  els.wireDiameter,
+  els.wireFeedSpeed,
+  els.weldTravelSpeed,
+  els.weldVoltage,
+  els.weldCurrent,
+  els.shieldingGas,
+  els.gasFlow,
   ...startPoseInputs,
   ...endPoseInputs,
   ...stockSizeInputs
 ];
 
 let cadViewer = null;
+let computeLockedControlStates = null;
 let resolveCadViewerReady;
 const cadViewerReady = new Promise((resolve) => {
   resolveCadViewerReady = resolve;
@@ -352,7 +366,7 @@ function applyWeldEdgesToViewer() {
 }
 
 function updateWeldEdgeUi() {
-  const available = state.mode === 'welding' && state.weldEdges.length > 0;
+  const available = state.mode === 'welding' && state.weldEdges.length > 0 && !state.computeInFlight;
   const selected = selectedWeldEdge();
   const currentOptions = Array.from(els.weldEdgeList.options).slice(1).map((option) => option.value);
   const optionIds = state.weldEdges.map((edge) => edge.id);
@@ -425,6 +439,9 @@ function updateWeldEdgeUi() {
 }
 
 function setWeldEdgeSelection(active) {
+  if (state.computeInFlight && active) {
+    return;
+  }
   state.weldEdgeSelectionActive = Boolean(active) &&
     state.mode === 'welding' && state.weldEdges.length > 0;
   cadViewer?.setWeldEdgeSelectionEnabled(state.weldEdgeSelectionActive);
@@ -438,6 +455,9 @@ function setWeldEdgeSelection(active) {
 }
 
 function handleWeldEdgeSelection(edgeId) {
+  if (state.computeInFlight) {
+    return;
+  }
   const edge = state.weldEdges.find((candidate) => candidate.id === String(edgeId));
   if (!edge) {
     return;
@@ -491,7 +511,8 @@ function applyDefaults() {
   els.showFrames.checked = true;
   els.showToolpath.checked = true;
   els.showStock.checked = true;
-  generateProgram();
+  state.program = [];
+  els.pathSummary.textContent = 'Press Compute to generate the path.';
 }
 
 function resetCalculator() {
@@ -723,6 +744,7 @@ async function generateCadProgram(computeRun = null) {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
+        computeId: computeRun?.computeId,
         assetId: state.workpieceAssetId,
         mode: state.mode,
         operation: els.pathType.value,
@@ -995,17 +1017,14 @@ function handleCadTransform({target, pose, phase}) {
   if (!Array.isArray(pose) || pose.length !== 6 || !pose.every(Number.isFinite)) {
     return;
   }
+  if (state.computeInFlight) {
+    return;
+  }
   const inputs = target === 'tcp' ? tcpPoseInputs : workpiecePoseInputs;
   const label = target === 'tcp' ? 'TCP pose' : 'Workpiece pose';
   if (phase === 'start') {
-    cancelScheduledLiveCompute();
-    state.liveComputePending = false;
-    cancelActiveCompute(`${label} changed; the previous compute was cancelled.`, 'stale');
-    state.programRevision += 1;
-    state.dirty = true;
-    state.collisionReport = null;
     pausePlayback();
-    setRobotStatus(`${label} is being edited in the CAD viewport.`, 'working');
+    setRobotStatus(`${label} is being edited. Press Compute when placement is ready.`, 'warning');
     return;
   }
 
@@ -1017,8 +1036,7 @@ function handleCadTransform({target, pose, phase}) {
     return;
   }
 
-  markProgramDirty(`${label} changed. Updating the path, IK, and simulation...`);
-  scheduleLivePoseCompute(label, 0);
+  markProgramDirty(`${label} changed. Press Compute to generate the path and update IK.`);
 }
 
 function previewCadPoseFromInputs(target) {
@@ -1173,41 +1191,85 @@ async function fetchJsonWithDeadline(
   }
 }
 
-function cancelActiveCompute(message = 'Compute cancelled.', kind = 'user') {
-  const run = state.activeCompute;
-  if (!run || run.controller.signal.aborted) {
-    return false;
+function computeId() {
+  if (globalThis.crypto?.randomUUID) {
+    return globalThis.crypto.randomUUID();
   }
-  run.abortKind = kind;
-  run.abortMessage = message;
-  stopComputeStageStatus(run);
-  if (kind === 'user') {
-    cancelScheduledLiveCompute();
-    state.liveComputePending = false;
-    setRobotStatus(message, 'warning');
-    logMessage(message, 'warning');
-  }
-  run.controller.abort();
-  return true;
+  return `compute-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-async function computeRobotProgram({liveUpdate = false} = {}) {
+async function requestServerComputeStop(run) {
+  if (!run?.computeId) {
+    return {ok: true, stopped: true};
+  }
+  if (!run.stopPromise) {
+    run.stopPromise = (async () => {
+      const stopDeadline = performance.now() + 10_000;
+      while (true) {
+        const {response, payload} = await fetchJsonWithDeadline(
+          '/cancel-compute',
+          {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({computeId: run.computeId})
+          },
+          {
+            controller: new AbortController(),
+            timeoutMs: 3_000,
+            stageLabel: 'Stopping computation'
+          }
+        );
+        if (!response.ok || !payload.ok) {
+          throw new Error(payload.error || 'The server could not stop the computation.');
+        }
+        if (payload.stopped) {
+          return payload;
+        }
+        if (performance.now() >= stopDeadline) {
+          throw new Error('The server did not confirm that computation stopped within 10 seconds.');
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      }
+    })();
+  }
+  return run.stopPromise;
+}
+
+function cancelActiveCompute(message = 'Computation stopped. Press Compute to start again.') {
+  const run = state.activeCompute;
+  if (!run || run.controller.signal.aborted) {
+    return Promise.resolve(false);
+  }
+  run.abortKind = 'user';
+  run.abortMessage = message;
+  stopComputeStageStatus(run);
+  setRobotStatus('Stopping computation...', 'working');
+  const stopped = requestServerComputeStop(run);
+  run.controller.abort();
+  return stopped
+    .then(() => {
+      setRobotStatus(message, 'warning');
+      logMessage(message, 'warning');
+      return true;
+    })
+    .catch((error) => {
+      setRobotStatus(`Stop failed: ${error.message}`, 'error');
+      logMessage(`Stop failed: ${error.message}`, 'error');
+      return false;
+    });
+}
+
+async function computeRobotProgram() {
   if (state.uploadInFlight) {
     setRobotStatus('Wait for the workpiece import to finish before computing.', 'warning');
     return false;
   }
   if (state.computeInFlight) {
-    if (liveUpdate) {
-      state.liveComputePending = true;
-    }
     return false;
   }
   if (state.mode === 'welding' && els.pathType.value === 'seam_edge' && !selectedWeldEdge()) {
     setRobotStatus('Click Zoom & Pick Edge above the 3D view before computing.', 'warning');
     return false;
-  }
-  if (!liveUpdate) {
-    cancelScheduledLiveCompute();
   }
   if (!state.workpieceAssetId && !generateProgram()) {
     return false;
@@ -1220,6 +1282,7 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
 
   const computeRevision = state.programRevision;
   const computeRun = {
+    computeId: computeId(),
     controller: new AbortController(),
     abortKind: null,
     abortMessage: '',
@@ -1266,6 +1329,7 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           unitMode: state.unitMode,
+          computeId: computeRun.computeId,
           mode: state.mode,
           poses: state.program.map((frame) => frame.pose),
           feedRate: activeTravelRate(),
@@ -1331,10 +1395,14 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
     return true;
   } catch (error) {
     if (computeRun.controller.signal.aborted && error.name !== 'TimeoutError') {
-      if (computeRun.abortKind === 'user') {
-        setRobotStatus(computeRun.abortMessage || 'Compute cancelled.', 'warning');
+      if (computeRun.stopPromise) {
+        await computeRun.stopPromise.catch(() => null);
       }
       return false;
+    }
+    if (error.name === 'TimeoutError') {
+      computeRun.abortKind = 'timeout';
+      await requestServerComputeStop(computeRun).catch(() => null);
     }
     setRobotStatus(`Compute failed: ${error.message}`, 'error');
     logMessage(`Compute failed: ${error.message}`, 'error');
@@ -1345,10 +1413,6 @@ async function computeRobotProgram({liveUpdate = false} = {}) {
       state.activeCompute = null;
       state.computeInFlight = false;
       setComputeLoading(false);
-      if (state.liveComputePending && computeRun.abortKind !== 'user') {
-        state.liveComputePending = false;
-        scheduleLivePoseCompute(state.liveUpdateLabel, 0);
-      }
     }
   }
 }
@@ -1388,9 +1452,6 @@ async function uploadWorkpiece() {
     setRobotStatus('Choose a STEP, STP, or STL workpiece file.', 'error');
     return false;
   }
-  cancelScheduledLiveCompute();
-  state.liveComputePending = false;
-  cancelActiveCompute('A new workpiece import replaced the previous compute.', 'stale');
   state.programRevision += 1;
   state.dirty = true;
   state.uploadInFlight = true;
@@ -1713,43 +1774,15 @@ function applySceneVisibility() {
   });
 }
 
-function cancelScheduledLiveCompute() {
-  if (state.liveComputeTimer) {
-    window.clearTimeout(state.liveComputeTimer);
-    state.liveComputeTimer = null;
-  }
-}
-
-function scheduleLivePoseCompute(label, delay = 650) {
-  cancelScheduledLiveCompute();
-  state.liveUpdateLabel = label;
-  setRobotStatus(`${label} changed. Live recompute queued...`, 'working');
-  state.liveComputeTimer = window.setTimeout(() => {
-    state.liveComputeTimer = null;
-    if (state.computeInFlight) {
-      state.liveComputePending = true;
-      return;
-    }
-    void computeRobotProgram({liveUpdate: true});
-  }, Math.max(0, delay));
-}
-
 function markProgramDirty(message = 'Program changed. Press Compute to update IK and simulation.') {
-  cancelActiveCompute(message, 'stale');
   state.programRevision += 1;
-  const validProgram = generateProgram();
   state.collisionReport = null;
   state.dirty = true;
   pausePlayback();
-  if (validProgram) {
-    setRobotStatus(message, 'warning');
-  }
+  setRobotStatus(message, 'warning');
 }
 
 function resetSimulation() {
-  cancelScheduledLiveCompute();
-  state.liveComputePending = false;
-  cancelActiveCompute('Simulation reset; the previous compute was cancelled.', 'stale');
   state.programRevision += 1;
   const preset = defaults[state.unitMode];
   els.pathType.value = state.mode === 'welding' ? 'seam_line' : 'carving_3d';
@@ -1781,7 +1814,8 @@ function resetSimulation() {
   byId('frameOriginsBody').replaceChildren();
   clearRobotFigure();
   setWeldEdgeSelection(false);
-  generateProgram();
+  state.program = [];
+  els.pathSummary.textContent = 'Press Compute to generate the path.';
   setRobotStatus(`Default ${state.mode} program loaded. Press Compute Robot Program.`, 'warning');
   logMessage(`Simulation inputs reset to the default ${state.mode} operation.`);
 }
@@ -1802,15 +1836,67 @@ function setRobotStatus(message, type) {
 }
 
 function setComputeLoading(loading) {
+  const actionControls = [
+    els.operationMode,
+    els.uploadWorkpiece,
+    els.selectWeldEdge,
+    els.viewportSelectWeldEdge,
+    els.clearWeldEdge,
+    byId('resetSimulation'),
+    byId('resetCalculator'),
+    byId('resetWelding'),
+    els.playPath,
+    byId('firstFrame'),
+    byId('previousFrame'),
+    byId('nextFrame'),
+    byId('lastFrame'),
+    byId('exportCsv'),
+    byId('exportJson'),
+    ...document.querySelectorAll('[data-unit-mode]')
+  ];
+  const lockedControls = [
+    ...document.querySelectorAll('input, select'),
+    ...actionControls
+  ];
+  if (loading) {
+    setWeldEdgeSelection(false);
+    els.timeline.disabled = true;
+    computeLockedControlStates = new Map(
+      lockedControls
+        .filter((control) => control !== els.timeline)
+        .map((control) => [control, control.disabled])
+    );
+    computeLockedControlStates.forEach((_wasDisabled, control) => {
+      control.disabled = true;
+    });
+  } else if (computeLockedControlStates) {
+    computeLockedControlStates.forEach((wasDisabled, control) => {
+      control.disabled = wasDisabled;
+    });
+    computeLockedControlStates = null;
+    els.timeline.disabled = state.figureFrameCount === 0 || state.dirty;
+  }
   els.computeRobot.disabled = state.uploadInFlight;
   els.computeRobot.classList.toggle('is-loading', loading);
   els.computeRobot.classList.toggle('cancel-compute', loading);
   els.computeRobot.setAttribute('aria-label', loading
-    ? 'Cancel the active robot program computation'
+    ? 'Stop the active robot program computation'
     : `Compute ${state.mode} robot program`);
   byId('computeText').textContent = loading
-    ? 'Cancel Compute'
+    ? 'Stop Compute'
     : `Compute ${state.mode === 'welding' ? 'Welding' : 'Machining'} Program`;
+  byId('stopPath').textContent = loading ? 'Stop Compute' : 'Stop';
+  byId('stopPath').classList.toggle('danger', loading);
+  byId('stopPath').setAttribute('aria-label', loading
+    ? 'Stop the active robot program computation'
+    : 'Stop playback and return to the first frame');
+  els.realRobotViewer.setAttribute('aria-busy', String(loading));
+  if (cadViewer?.transformControls) {
+    cadViewer.transformControls.enabled = !loading;
+  }
+  if (!loading) {
+    updateWeldEdgeUi();
+  }
 }
 
 function logMessage(message, type = 'info') {
@@ -1847,8 +1933,8 @@ function switchTab(tabName) {
 }
 
 function exportCsv() {
-  if (!state.robotFrames.length) {
-    setRobotStatus('Compute the robot program before exporting CSV.', 'warning');
+  if (!state.robotFrames.length || state.dirty) {
+    setRobotStatus('Press Compute before exporting the current program.', 'warning');
     return;
   }
   const header = ['ProgramPoint', ...poseAxes, 'J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
@@ -1863,8 +1949,9 @@ function exportCsv() {
 }
 
 function exportJson() {
-  if (!state.program.length) {
-    generateProgram();
+  if (!state.program.length || !state.robotFrames.length || state.dirty) {
+    setRobotStatus('Press Compute before exporting the current project.', 'warning');
+    return;
   }
   const payload = {
     name: `KR10 ${state.mode} program`,
@@ -1952,7 +2039,9 @@ async function checkServer() {
 }
 
 function hasSolvedRobot() {
-  return Boolean(cadViewer && els.realRobotViewer.data && state.figureFrameCount > 0);
+  return Boolean(
+    cadViewer && els.realRobotViewer.data && state.figureFrameCount > 0 && !state.dirty
+  );
 }
 
 function setInputValues(inputs, values) {
@@ -2063,9 +2152,15 @@ els.pathType.addEventListener('change', () => {
 });
 els.material.addEventListener('change', applyMaterialPreset);
 byId('calculate').addEventListener('click', calculate);
-byId('resetCalculator').addEventListener('click', resetCalculator);
+byId('resetCalculator').addEventListener('click', () => {
+  resetCalculator();
+  markProgramDirty('Machining inputs reset. Press Compute to update the program.');
+});
 byId('calculateWelding').addEventListener('click', calculateWelding);
-byId('resetWelding').addEventListener('click', resetWeldingInputs);
+byId('resetWelding').addEventListener('click', () => {
+  resetWeldingInputs();
+  markProgramDirty('Welding inputs reset. Press Compute to update the program.');
+});
 els.uploadWorkpiece.addEventListener('click', uploadWorkpiece);
 els.workpieceFile.addEventListener('change', () => {
   if (els.workpieceFile.files.length) {
@@ -2074,7 +2169,7 @@ els.workpieceFile.addEventListener('change', () => {
 });
 els.computeRobot.addEventListener('click', () => {
   if (state.computeInFlight) {
-    cancelActiveCompute('Compute cancelled. Adjust the setup and press Compute to try again.', 'user');
+    void cancelActiveCompute();
     return;
   }
   void computeRobotProgram();
@@ -2091,7 +2186,13 @@ byId('lastFrame').addEventListener('click', () => {
   pausePlayback();
   void goToFrame(state.figureFrameCount - 1);
 });
-byId('stopPath').addEventListener('click', () => stopPlayback(true));
+byId('stopPath').addEventListener('click', () => {
+  if (state.computeInFlight) {
+    void cancelActiveCompute();
+    return;
+  }
+  stopPlayback(true);
+});
 els.timeline.addEventListener('input', () => {
   pausePlayback();
   void goToFrame(Number(els.timeline.value));
@@ -2136,13 +2237,11 @@ byId('clearMessages').addEventListener('click', () => {
   inputs.forEach((input) => {
     input.addEventListener('input', () => {
       previewCadPoseFromInputs(target);
-      markProgramDirty(`${label} changed. Updating the live simulation...`);
-      scheduleLivePoseCompute(label);
+      markProgramDirty(`${label} changed. Press Compute to generate the path and update IK.`);
     });
     input.addEventListener('change', () => {
       previewCadPoseFromInputs(target);
-      markProgramDirty(`${label} changed. Updating the live simulation...`);
-      scheduleLivePoseCompute(label, 0);
+      markProgramDirty(`${label} changed. Press Compute to generate the path and update IK.`);
     });
   });
 });

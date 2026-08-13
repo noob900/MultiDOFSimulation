@@ -8,7 +8,9 @@ import secrets
 import sys
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -139,6 +141,104 @@ class WeldingTorchEnvelope:
 
 class WeldingCollisionError(ValueError):
     pass
+
+
+class ComputationCancelled(RuntimeError):
+    """Raised cooperatively when the user stops an active computation."""
+
+
+def validate_compute_id(compute_id: object) -> str:
+    if (
+        not isinstance(compute_id, str)
+        or not compute_id.strip()
+        or len(compute_id) > 128
+    ):
+        raise ValueError(
+            "computeId must be a non-empty string no longer than 128 characters."
+        )
+    return compute_id
+
+
+@dataclass
+class ComputeCancellation:
+    compute_id: str
+    stage: str
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    done_event: threading.Event = field(default_factory=threading.Event)
+
+    def checkpoint(self) -> None:
+        if self.cancel_event.is_set():
+            raise ComputationCancelled("Compute cancelled by the user.")
+
+
+class ComputeRegistry:
+    """Tracks active stages and retains short-lived run cancellation signals."""
+
+    CANCEL_TOMBSTONE_SECONDS = 120.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[str, ComputeCancellation] = {}
+        self._cancelled_until: dict[str, float] = {}
+
+    def _prune_cancelled_locked(self, now: float) -> None:
+        expired = [
+            compute_id
+            for compute_id, expires_at in self._cancelled_until.items()
+            if expires_at <= now
+        ]
+        for compute_id in expired:
+            self._cancelled_until.pop(compute_id, None)
+
+    @contextmanager
+    def stage(self, compute_id: object, stage: str):
+        normalized_id = validate_compute_id(compute_id)
+        cancellation = ComputeCancellation(normalized_id, stage)
+        with self._lock:
+            now = time.monotonic()
+            self._prune_cancelled_locked(now)
+            current = self._active.get(normalized_id)
+            if current is not None and not current.done_event.is_set():
+                raise RuntimeError(
+                    f"Compute {normalized_id!r} already has an active stage."
+                )
+            if normalized_id in self._cancelled_until:
+                cancellation.cancel_event.set()
+            self._active[normalized_id] = cancellation
+        try:
+            cancellation.checkpoint()
+            yield cancellation
+        finally:
+            cancellation.done_event.set()
+            with self._lock:
+                if self._active.get(normalized_id) is cancellation:
+                    self._active.pop(normalized_id, None)
+
+    def cancel(self, compute_id: object, wait_seconds: float = 1.0) -> dict:
+        normalized_id = validate_compute_id(compute_id)
+        with self._lock:
+            now = time.monotonic()
+            self._prune_cancelled_locked(now)
+            self._cancelled_until[normalized_id] = now + self.CANCEL_TOMBSTONE_SECONDS
+            cancellation = self._active.get(normalized_id)
+        if cancellation is None:
+            # Stop is intentionally idempotent. Retaining the cancellation
+            # signal also closes the race between the CAD and IK stages.
+            return {"found": False, "stopped": True, "stage": None}
+        cancellation.cancel_event.set()
+        stopped = cancellation.done_event.wait(max(0.0, float(wait_seconds)))
+        return {
+            "found": True,
+            "stopped": bool(stopped),
+            "stage": cancellation.stage,
+        }
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+
+COMPUTATIONS = ComputeRegistry()
 
 
 @lru_cache(maxsize=1)
@@ -940,7 +1040,11 @@ def recommend_machining_tool(asset: WorkpieceMesh, operation: str) -> dict:
 
 
 class CadToolpathPlanner:
-    def __init__(self, asset: WorkpieceMesh):
+    def __init__(
+        self,
+        asset: WorkpieceMesh,
+        cancellation: ComputeCancellation | None = None,
+    ):
         import trimesh
 
         self.asset = asset
@@ -959,6 +1063,11 @@ class CadToolpathPlanner:
         )
         self._collision_surface: pv.PolyData | None = None
         self._implicit_distance = None
+        self.cancellation = cancellation
+
+    def check_cancelled(self) -> None:
+        if self.cancellation is not None:
+            self.cancellation.checkpoint()
 
     def generate(
         self,
@@ -972,6 +1081,7 @@ class CadToolpathPlanner:
         weld_edge_id: str | None = None,
         reverse_weld_edge: bool = False,
     ) -> tuple[list[list[float]], list[str], dict | None]:
+        self.check_cancelled()
         tool_diameter_mm = float(tool_diameter_mm)
         if mode != "welding" and (
             not np.isfinite(tool_diameter_mm) or tool_diameter_mm <= 0.0
@@ -1017,8 +1127,10 @@ class CadToolpathPlanner:
                     "3D carving uses a top-projected height map; undercuts require an additional indexed setup."
                 )
         if mode != "welding":
+            self.check_cancelled()
             poses = [self.pose_from_surface(point, normal) for point, normal in samples]
             collision_report = None
+        self.check_cancelled()
         if len(poses) < 2:
             raise ValueError("The selected strategy could not generate a path on this workpiece.")
         return poses, warnings, collision_report
@@ -1079,6 +1191,7 @@ class CadToolpathPlanner:
         collision_errors: list[str] = []
         for offset_fraction in offset_candidates:
             for curve_scale in curve_scales:
+                self.check_cancelled()
                 samples = (
                     self.curved_seam(count, offset_fraction, curve_scale)
                     if operation == "seam_curve"
@@ -1184,6 +1297,7 @@ class CadToolpathPlanner:
         adjusted_poses = 0
         yaw_angles = np.radians(np.asarray(WELDING_YAW_CANDIDATES_DEG, dtype=float))
         for index, (surface_point, surface_normal) in enumerate(samples):
+            self.check_cancelled()
             normal = self.normalize(surface_normal)
             base_frame = self.surface_frame(surface_point + normal * standoff_mm, normal)
             candidates = [self.rotate_frame_about_local_z(base_frame, yaw) for yaw in yaw_angles]
@@ -1242,10 +1356,13 @@ class CadToolpathPlanner:
         densify: bool,
         context: str,
     ) -> dict:
+        self.check_cancelled()
         if not frames:
             raise WeldingCollisionError("No welding poses were available for collision checking.")
         checked_frames = self.densify_frames(frames) if densify else frames
+        self.check_cancelled()
         body_clearances, tcp_clearances = self.welding_frame_clearances(checked_frames)
+        self.check_cancelled()
         body_failures = np.flatnonzero(body_clearances < clearance_mm - 1e-6)
         tip_failures = np.flatnonzero(
             tcp_clearances < -WELDING_TIP_PENETRATION_TOLERANCE_MM
@@ -1278,6 +1395,7 @@ class CadToolpathPlanner:
         self,
         frames: list[np.ndarray],
     ) -> tuple[np.ndarray, np.ndarray]:
+        self.check_cancelled()
         envelope = welding_torch_envelope()
         rotations = np.asarray([frame[:3, :3] for frame in frames], dtype=float)
         origins = np.asarray([frame[:3, 3] for frame in frames], dtype=float)
@@ -1288,6 +1406,7 @@ class CadToolpathPlanner:
         body_distances = self.surface_distances(sphere_centers.reshape((-1, 3))).reshape(
             (len(frames), -1)
         )
+        self.check_cancelled()
         body_clearances = np.min(
             body_distances - envelope.radii_mm[np.newaxis, :],
             axis=1,
@@ -1296,6 +1415,7 @@ class CadToolpathPlanner:
         return body_clearances, tcp_clearances
 
     def surface_distances(self, points: np.ndarray) -> np.ndarray:
+        self.check_cancelled()
         if self._implicit_distance is None:
             from vtkmodules.vtkFiltersCore import vtkImplicitPolyDataDistance
 
@@ -1308,14 +1428,12 @@ class CadToolpathPlanner:
             )
             self._implicit_distance = vtkImplicitPolyDataDistance()
             self._implicit_distance.SetInput(self._collision_surface)
-        distances = np.fromiter(
-            (
-                float(self._implicit_distance.EvaluateFunction(point))
-                for point in np.asarray(points, dtype=float)
-            ),
-            dtype=float,
-            count=len(points),
-        )
+        distances_list: list[float] = []
+        for index, point in enumerate(np.asarray(points, dtype=float)):
+            if index % 32 == 0:
+                self.check_cancelled()
+            distances_list.append(float(self._implicit_distance.EvaluateFunction(point)))
+        distances = np.asarray(distances_list, dtype=float)
         return distances if self.signed_collision_distance else np.abs(distances)
 
     def densify_frames(self, frames: list[np.ndarray]) -> list[np.ndarray]:
@@ -1326,6 +1444,7 @@ class CadToolpathPlanner:
         dense: list[np.ndarray] = []
         angular_step = np.radians(WELDING_SWEEP_ANGULAR_STEP_DEG)
         for start, end in zip(frames[:-1], frames[1:]):
+            self.check_cancelled()
             relative_rotvec = Rotation.from_matrix(
                 start[:3, :3].T @ end[:3, :3]
             ).as_rotvec()
@@ -1343,6 +1462,8 @@ class CadToolpathPlanner:
                 ),
             )
             for step in range(steps):
+                if step % 32 == 0:
+                    self.check_cancelled()
                 blend = step / steps
                 frame = np.eye(4)
                 frame[:3, :3] = start[:3, :3] @ Rotation.from_rotvec(
@@ -1400,6 +1521,7 @@ class CadToolpathPlanner:
         ) * y_step
         xy: list[tuple[float, float]] = []
         for row, y_value in enumerate(y_values):
+            self.check_cancelled()
             x_values = base_x_values
             if row % 2:
                 x_values = x_values[::-1]
@@ -1431,6 +1553,7 @@ class CadToolpathPlanner:
         ) * y_step
         xy: list[tuple[float, float]] = []
         for row, y_value in enumerate(y_values):
+            self.check_cancelled()
             x_values = base_x_values if row % 2 == 0 else base_x_values[::-1]
             xy.extend((x_value, y_value) for x_value in x_values)
         dense_samples = self.project_top(np.asarray(xy, dtype=float))
@@ -1447,6 +1570,7 @@ class CadToolpathPlanner:
         depth = max(diameter * 1.5, min(15.0, self.extents[2] * 0.12))
         normal = np.array([0.0, 0.0, 1.0], dtype=float)
         for point, _surface_normal in projected:
+            self.check_cancelled()
             cycle.extend(
                 [
                     (point + normal * 18.0, normal),
@@ -1470,8 +1594,10 @@ class CadToolpathPlanner:
         layer_values = np.linspace(stock_top, self.minimum[2] + self.extents[2] * 0.12, max(2, min(layers, 8)))
         samples = []
         for layer_index, layer in enumerate(layer_values):
+            self.check_cancelled()
             row = base_samples if layer_index % 2 == 0 else list(reversed(base_samples))
             for surface_point, _normal in row:
+                self.check_cancelled()
                 if surface_point[2] < layer - max(0.5, tool_diameter * 0.1):
                     samples.append((np.array([surface_point[0], surface_point[1], layer]), np.array([0.0, 0.0, 1.0])))
                 if len(samples) >= count:
@@ -1499,6 +1625,7 @@ class CadToolpathPlanner:
         ordered = [first[0], first[1]]
         tolerance = max(1e-5, float(np.max(self.extents)) * 1e-6)
         while remaining:
+            self.check_cancelled()
             current = ordered[-1]
             distances = [
                 min(
@@ -1530,6 +1657,7 @@ class CadToolpathPlanner:
         self,
         xy_points: np.ndarray,
     ) -> list[list[tuple[np.ndarray, np.ndarray]]]:
+        self.check_cancelled()
         if not len(xy_points):
             return []
         ray_height = self.maximum[2] + max(10.0, self.extents[2] * 0.2)
@@ -1540,8 +1668,10 @@ class CadToolpathPlanner:
             directions,
             multiple_hits=False,
         )
+        self.check_cancelled()
         hits = {}
         for location, ray_index, triangle_index in zip(locations, ray_indices, triangle_indices):
+            self.check_cancelled()
             normal = np.asarray(self.mesh.face_normals[int(triangle_index)], dtype=float)
             if normal[2] < 0.0:
                 normal = -normal
@@ -1549,6 +1679,7 @@ class CadToolpathPlanner:
         runs: list[list[tuple[np.ndarray, np.ndarray]]] = []
         previous_index: int | None = None
         for index in sorted(hits):
+            self.check_cancelled()
             if previous_index is None or index != previous_index + 1:
                 runs.append([])
             runs[-1].append(hits[index])
@@ -1558,9 +1689,12 @@ class CadToolpathPlanner:
     def closest_surface(self, points: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
         import trimesh
 
+        self.check_cancelled()
         closest, _distance, triangle_ids = trimesh.proximity.closest_point(self.mesh, points)
+        self.check_cancelled()
         samples = []
         for point, triangle_id in zip(closest, triangle_ids):
+            self.check_cancelled()
             normal = np.asarray(self.mesh.face_normals[int(triangle_id)], dtype=float)
             radial = np.asarray(point, dtype=float)
             if float(np.dot(normal, radial)) < 0.0:
@@ -1697,7 +1831,10 @@ class CncRobotSimulation:
         tcp_pose: list[float] | None = None,
         use_program_orientation: bool = False,
         welding_clearance_mm: float = DEFAULT_WELDING_CLEARANCE_MM,
+        cancellation: ComputeCancellation | None = None,
     ) -> dict:
+        if cancellation is not None:
+            cancellation.checkpoint()
         if len(poses) < 2:
             raise ValueError("Toolpath must contain at least two XYZABC poses.")
         pose_values = np.asarray(poses, dtype=float)
@@ -1722,6 +1859,8 @@ class CncRobotSimulation:
                 "Another robot computation is still finishing. Wait a moment, then press Compute again."
             )
         try:
+            if cancellation is not None:
+                cancellation.checkpoint()
             self.robot_model.configure_tool(mode, tcp_values)
             return self.solve_configured(
                 pose_values,
@@ -1731,6 +1870,7 @@ class CncRobotSimulation:
                 mode,
                 use_program_orientation,
                 welding_clearance_mm,
+                cancellation,
             )
         finally:
             self.solve_lock.release()
@@ -1744,14 +1884,19 @@ class CncRobotSimulation:
         mode: str,
         use_program_orientation: bool,
         welding_clearance_mm: float,
+        cancellation: ComputeCancellation | None = None,
     ) -> dict:
+        if cancellation is not None:
+            cancellation.checkpoint()
         target_frames = [
             pose_to_frame_mm(pose, unit_mode, use_program_orientation)
             for pose in pose_values
         ]
         path = CncToolPath(target_frames)
         sampled_indices = path.sample_indices()
-        simulator = self.robot_simulator(path)
+        simulator = self.robot_simulator(path, cancellation)
+        if cancellation is not None:
+            cancellation.checkpoint()
         q_values = simulator.robot_motion_q
         solved_targets = simulator.target_frames
         collision_report = None
@@ -1761,14 +1906,24 @@ class CncRobotSimulation:
                 stock,
                 unit_mode,
                 welding_clearance_mm,
+                cancellation,
             )
         # Collision failures should be reported before spending most of the
         # request serializing the animated robot scene.
         figure = self.simulator_figure(simulator)
-        frames = [
-            self.robot_frame(q, unit_mode, sampled_indices[index], pose_values[sampled_indices[index]])
-            for index, q in enumerate(q_values)
-        ]
+        frames = []
+        for index, q in enumerate(q_values):
+            if cancellation is not None:
+                cancellation.checkpoint()
+            frames.append(
+                self.robot_frame(
+                    q,
+                    unit_mode,
+                    sampled_indices[index],
+                    pose_values[sampled_indices[index]],
+                    cancellation,
+                )
+            )
         metrics, warnings = self.simulation_metrics(
             pose_values,
             target_frames,
@@ -1777,8 +1932,13 @@ class CncRobotSimulation:
             feed_rate,
             unit_mode,
             collision_report,
+            cancellation,
         )
+        if cancellation is not None:
+            cancellation.checkpoint()
         self.add_stock_to_figure(figure, stock, unit_mode, target_frames)
+        if cancellation is not None:
+            cancellation.checkpoint()
         self.style_figure(figure)
         workpiece_pose = self.workpiece_frame(stock, unit_mode)
         return {
@@ -1796,13 +1956,18 @@ class CncRobotSimulation:
             "tcp_from_flange": frame_xyzabc(self.robot_model.tcp_from_flange_mm, unit_mode),
         }
 
-    def robot_simulator(self, path: CncToolPath) -> robot_sim.RobotHtmlSimulator:
+    def robot_simulator(
+        self,
+        path: CncToolPath,
+        cancellation: ComputeCancellation | None = None,
+    ) -> robot_sim.RobotHtmlSimulator:
         return robot_sim.RobotHtmlSimulator(
             self.robot_model,
             HTML_PATH,
             workobject=None,
             surface_path=path,
             animation_frames=WORKSTATION_PLAYBACK_FRAMES,
+            cancel_check=(cancellation.checkpoint if cancellation is not None else None),
         )
 
     def simulator_figure(self, simulator: robot_sim.RobotHtmlSimulator) -> dict:
@@ -1814,7 +1979,10 @@ class CncRobotSimulation:
         stock: dict | None,
         unit_mode: str,
         clearance_mm: float,
+        cancellation: ComputeCancellation | None = None,
     ) -> dict:
+        if cancellation is not None:
+            cancellation.checkpoint()
         if not isinstance(stock, dict):
             raise WeldingCollisionError(
                 "Welding collision checking requires an imported workpiece or fallback stock."
@@ -1843,7 +2011,9 @@ class CncRobotSimulation:
             workpiece_from_world @ self.robot_model.tcp_frame_mm(q)
             for q in simulator.playback_q
         ]
-        planner = CadToolpathPlanner(asset)
+        if cancellation is not None:
+            cancellation.checkpoint()
+        planner = CadToolpathPlanner(asset, cancellation)
         report = planner.validate_welding_frames(
             playback_frames,
             clearance_mm,
@@ -1859,10 +2029,13 @@ class CncRobotSimulation:
         unit_mode: str,
         program_index: int,
         programmed_pose: np.ndarray,
+        cancellation: ComputeCancellation | None = None,
     ) -> dict:
         joints = []
         link_names = []
         for link_name in ROBOT_LINKS:
+            if cancellation is not None:
+                cancellation.checkpoint()
             if not self.has_link(link_name):
                 continue
             frame = self.robot_model.display_frame_mm(q, link_name)
@@ -1893,7 +2066,10 @@ class CncRobotSimulation:
         feed_rate: float,
         unit_mode: str,
         collision_report: dict | None,
+        cancellation: ComputeCancellation | None = None,
     ) -> tuple[dict, list[str]]:
+        if cancellation is not None:
+            cancellation.checkpoint()
         points_mm = np.asarray([frame[:3, 3] for frame in target_frames], dtype=float)
         segment_lengths = np.linalg.norm(np.diff(points_mm, axis=0), axis=1)
         travel_mm = float(np.sum(segment_lengths))
@@ -1913,6 +2089,8 @@ class CncRobotSimulation:
 
         errors_mm = []
         for q, target in zip(q_values, solved_targets):
+            if cancellation is not None:
+                cancellation.checkpoint()
             actual = self.robot_model.tcp_frame_mm(q)
             errors_mm.append(float(np.linalg.norm(actual[:3, 3] - target[:3, 3])))
         max_tcp_error_mm = max(errors_mm, default=0.0)
@@ -2201,12 +2379,16 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/generate-cad-toolpath":
             self.generate_cad_toolpath()
             return
+        if parsed.path == "/cancel-compute":
+            self.cancel_compute()
+            return
         if parsed.path != "/solve-robot-ik":
             self.send_error(404, "Endpoint not found")
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            compute_id = validate_compute_id(payload.get("computeId"))
             unit_mode = payload.get("unitMode", "metric")
             if unit_mode not in {"metric", "imperial"}:
                 raise ValueError("unitMode must be metric or imperial.")
@@ -2221,9 +2403,8 @@ class Handler(BaseHTTPRequestHandler):
             welding_clearance = float(
                 payload.get("weldingClearanceMm", DEFAULT_WELDING_CLEARANCE_MM)
             )
-            self.send_json(
-                200,
-                self.simulation.solve(
+            with COMPUTATIONS.stage(compute_id, "robot_ik") as cancellation:
+                result = self.simulation.solve(
                     poses,
                     unit_mode,
                     feed_rate,
@@ -2232,10 +2413,34 @@ class Handler(BaseHTTPRequestHandler):
                     tcp_pose,
                     use_program_orientation,
                     welding_clearance,
-                ),
+                    cancellation,
+                )
+            self.send_json(200, result)
+        except ComputationCancelled as exc:
+            self.send_json(
+                409,
+                {
+                    "ok": False,
+                    "cancelled": True,
+                    "status": "cancelled",
+                    "error": str(exc),
+                },
             )
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {"ok": False, "error": str(exc)})
+        except RuntimeError as exc:
+            self.send_json(409, {"ok": False, "error": str(exc)})
         except Exception as exc:
             self.send_json(500, {"ok": False, "error": str(exc)})
+
+    def cancel_compute(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            result = COMPUTATIONS.cancel(payload.get("computeId"))
+            self.send_json(200, {"ok": True, **result})
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self.send_json(400, {"ok": False, "error": str(exc)})
 
     def upload_workpiece(self, parsed) -> None:
         try:
@@ -2272,6 +2477,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            compute_id = validate_compute_id(payload.get("computeId"))
             asset = WORKPIECES.get(payload.get("assetId"))
             if asset is None:
                 raise ValueError("The imported workpiece is no longer available. Import it again.")
@@ -2296,19 +2502,21 @@ class Handler(BaseHTTPRequestHandler):
             reverse_weld_edge = payload.get("reverseWeldEdge", False)
             if not isinstance(reverse_weld_edge, bool):
                 raise ValueError("reverseWeldEdge must be true or false.")
-            planner = CadToolpathPlanner(asset)
-            poses, warnings, collision_report = planner.generate(
-                mode,
-                operation,
-                point_count,
-                passes,
-                tool_diameter,
-                welding_clearance,
-                welding_standoff,
-                weld_edge_id,
-                reverse_weld_edge,
-            )
-            recommendation = recommend_machining_tool(asset, operation)
+            with COMPUTATIONS.stage(compute_id, "cad_toolpath") as cancellation:
+                planner = CadToolpathPlanner(asset, cancellation)
+                poses, warnings, collision_report = planner.generate(
+                    mode,
+                    operation,
+                    point_count,
+                    passes,
+                    tool_diameter,
+                    welding_clearance,
+                    welding_standoff,
+                    weld_edge_id,
+                    reverse_weld_edge,
+                )
+                cancellation.checkpoint()
+                recommendation = recommend_machining_tool(asset, operation)
             self.send_json(
                 200,
                 {
@@ -2321,6 +2529,16 @@ class Handler(BaseHTTPRequestHandler):
                         float(value) for value in automatic_stock_size_mm(asset)
                     ],
                     "recommendedTool": recommendation,
+                },
+            )
+        except ComputationCancelled as exc:
+            self.send_json(
+                409,
+                {
+                    "ok": False,
+                    "cancelled": True,
+                    "status": "cancelled",
+                    "error": str(exc),
                 },
             )
         except Exception as exc:
@@ -2345,8 +2563,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
-            # A browser cancellation does not interrupt the numerical solve,
-            # but it should not turn the finished request into a server error.
+            # The cancellation endpoint interrupts cooperative work. A client
+            # may still close either connection before the response is written.
             return
 
 

@@ -141,6 +141,7 @@ async function main() {
           traces: document.getElementById('realRobotViewer').data?.length || 0,
           status: document.getElementById('robotStatusText').textContent,
           timelineMax: document.getElementById('timeline').max,
+          timelineDisabled: document.getElementById('timeline').disabled,
           programRows: document.querySelectorAll('#programBody tr').length,
           frameOriginRows: document.querySelectorAll('#frameOriginsBody tr').length,
           machiningTool: document.getElementById('realRobotViewer').data
@@ -162,6 +163,7 @@ async function main() {
     if (
       result.robotFrames !== 12 ||
       result.animationFrames < 12 ||
+      result.timelineDisabled ||
       result.traces < 1 ||
       result.programRows !== 12 ||
       result.frameOriginRows !== 4 ||
@@ -205,11 +207,13 @@ async function main() {
           const duringCompute = {
             inFlight: state.computeInFlight,
             label: document.getElementById('computeText').textContent,
+            stopLabel: document.getElementById('stopPath').textContent,
             status: document.getElementById('robotStatusText').textContent,
             disabled: document.getElementById('computeRobot').disabled,
-            cancelClass: document.getElementById('computeRobot').classList.contains('cancel-compute')
+            cancelClass: document.getElementById('computeRobot').classList.contains('cancel-compute'),
+            ariaBusy: document.getElementById('realRobotViewer').getAttribute('aria-busy')
           };
-          document.getElementById('computeRobot').click();
+          document.getElementById('stopPath').click();
           const computeResult = await computePromise;
           await new Promise((resolve) => setTimeout(resolve, 0));
           let timeoutName = '';
@@ -237,9 +241,9 @@ async function main() {
             duringCompute,
             inFlight: state.computeInFlight,
             activeCompute: state.activeCompute !== null,
-            pending: state.liveComputePending,
-            timer: state.liveComputeTimer !== null,
             label: document.getElementById('computeText').textContent,
+            stopLabel: document.getElementById('stopPath').textContent,
+            ariaBusy: document.getElementById('realRobotViewer').getAttribute('aria-busy'),
             status: document.getElementById('robotStatusText').textContent
           });
         } finally {
@@ -257,17 +261,19 @@ async function main() {
       cancelResult.timeoutName !== 'TimeoutError' ||
       !cancelResult.timeoutMessage.includes('timed out') ||
       !cancelResult.duringCompute.inFlight ||
-      cancelResult.duringCompute.label !== 'Cancel Compute' ||
+      cancelResult.duringCompute.label !== 'Stop Compute' ||
+      cancelResult.duringCompute.stopLabel !== 'Stop Compute' ||
       !cancelResult.duringCompute.status.includes('step 1/1') ||
       !cancelResult.duringCompute.status.includes('elapsed') ||
       cancelResult.duringCompute.disabled ||
       !cancelResult.duringCompute.cancelClass ||
+      cancelResult.duringCompute.ariaBusy !== 'true' ||
       cancelResult.inFlight ||
       cancelResult.activeCompute ||
-      cancelResult.pending ||
-      cancelResult.timer ||
       cancelResult.label !== 'Compute Machining Program' ||
-      !cancelResult.status.includes('Compute cancelled')
+      cancelResult.stopLabel !== 'Stop' ||
+      cancelResult.ariaBusy !== 'false' ||
+      !cancelResult.status.includes('Computation stopped')
     ) {
       throw new Error(`Compute cancellation lifecycle failed: ${JSON.stringify(cancelResult)}`);
     }
@@ -365,19 +371,27 @@ async function main() {
       throw new Error(`Adapter import smoke test failed: ${JSON.stringify(importedResult)}`);
     }
 
-    const liveImportedBefore = await send('Runtime.evaluate', {
+    await send('Runtime.evaluate', {
       expression: `(() => {
-        const trace = document.getElementById('realRobotViewer').data
-          .find((item) => String(item.name).includes('Adapter.stl'));
-        return JSON.stringify({
+        window.__manualComputeOriginalFetch = window.fetch;
+        window.__manualComputeRequests = {cad: 0, ik: 0};
+        window.__manualComputeSnapshot = {
           revision: state.programRevision,
-          meshMeanX: trace.x.reduce((sum, value) => sum + value, 0) / trace.x.length,
-          firstJoints: state.robotFrames[0].q_deg
-        });
+          workpieceFrame: [...state.workpieceFrame],
+          tcpFromFlange: [...state.tcpFromFlange],
+          firstJoints: [...state.robotFrames[0].q_deg],
+          robotFrameCount: state.robotFrames.length
+        };
+        window.fetch = (input, options) => {
+          const rawUrl = typeof input === 'string' ? input : input.url;
+          const pathname = new URL(rawUrl, location.href).pathname;
+          if (pathname === '/generate-cad-toolpath') window.__manualComputeRequests.cad += 1;
+          if (pathname === '/solve-robot-ik') window.__manualComputeRequests.ik += 1;
+          return window.__manualComputeOriginalFetch(input, options);
+        };
       })()`,
-      returnByValue: true
+      awaitPromise: true
     });
-    const liveImportedStart = JSON.parse(liveImportedBefore.result.value);
     await send('Runtime.evaluate', {
       expression:
         "document.getElementById('workpieceX').value='960';" +
@@ -390,41 +404,81 @@ async function main() {
         "document.getElementById('tcpB').dispatchEvent(new Event('change',{bubbles:true}));",
       awaitPromise: true
     });
-    await waitForEvaluation(
-      send,
-      "!state.computeInFlight && state.liveComputeTimer === null && !state.dirty && " +
-        "Math.abs(state.workpieceFrame[0] - 960) < 0.001 && Math.abs(state.workpieceFrame[5] - 2) < 0.001 && " +
-        "Math.abs(state.tcpFromFlange[0] - 305) < 0.001 && Math.abs(state.tcpFromFlange[4] + 89) < 0.01",
-      'Imported workpiece and TCP poses did not recompute live.',
-      360
-    );
-    const liveImportedEvaluation = await send('Runtime.evaluate', {
-      expression: `(() => {
-        const trace = document.getElementById('realRobotViewer').data
-          .find((item) => String(item.name).includes('Adapter.stl'));
-        return JSON.stringify({
-          revision: state.programRevision,
-          workpieceFrame: state.workpieceFrame,
-          tcpFromFlange: state.tcpFromFlange,
-          meshMeanX: trace.x.reduce((sum, value) => sum + value, 0) / trace.x.length,
-          firstJoints: state.robotFrames[0].q_deg,
-          maxTcpError: state.metrics.max_tcp_error_mm,
-          status: document.getElementById('robotStatusText').textContent
-        });
-      })()`,
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const manualDirtyEvaluation = await send('Runtime.evaluate', {
+      expression: `JSON.stringify({
+        requests: window.__manualComputeRequests,
+        snapshot: window.__manualComputeSnapshot,
+        revision: state.programRevision,
+        dirty: state.dirty,
+        computeInFlight: state.computeInFlight,
+        workpieceFrame: state.workpieceFrame,
+        tcpFromFlange: state.tcpFromFlange,
+        firstJoints: state.robotFrames[0].q_deg,
+        robotFrameCount: state.robotFrames.length,
+        workpieceInput: Number(document.getElementById('workpieceX').value),
+        tcpInput: Number(document.getElementById('tcpX').value),
+        status: document.getElementById('robotStatusText').textContent
+      })`,
       returnByValue: true
     });
-    const liveImportedResult = JSON.parse(liveImportedEvaluation.result.value);
+    const manualDirty = JSON.parse(manualDirtyEvaluation.result.value);
     if (
-      liveImportedResult.revision <= liveImportedStart.revision ||
-      Math.abs(liveImportedResult.meshMeanX - liveImportedStart.meshMeanX) < 5 ||
-      !liveImportedResult.firstJoints.some(
-        (value, index) => Math.abs(value - liveImportedStart.firstJoints[index]) > 0.1
-      ) ||
-      liveImportedResult.maxTcpError > 0.1 ||
-      !liveImportedResult.status.includes('Robot program ready')
+      manualDirty.requests.cad !== 0 ||
+      manualDirty.requests.ik !== 0 ||
+      manualDirty.revision <= manualDirty.snapshot.revision ||
+      manualDirty.dirty !== true ||
+      manualDirty.computeInFlight ||
+      manualDirty.workpieceInput !== 960 ||
+      manualDirty.tcpInput !== 305 ||
+      JSON.stringify(manualDirty.workpieceFrame) !== JSON.stringify(manualDirty.snapshot.workpieceFrame) ||
+      JSON.stringify(manualDirty.tcpFromFlange) !== JSON.stringify(manualDirty.snapshot.tcpFromFlange) ||
+      JSON.stringify(manualDirty.firstJoints) !== JSON.stringify(manualDirty.snapshot.firstJoints) ||
+      manualDirty.robotFrameCount !== manualDirty.snapshot.robotFrameCount ||
+      !manualDirty.status.includes('Press Compute')
     ) {
-      throw new Error(`Live imported-pose test failed: ${JSON.stringify(liveImportedResult)}`);
+      throw new Error(`Pose edits unexpectedly computed a program: ${JSON.stringify(manualDirty)}`);
+    }
+    const manualComputeEvaluation = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        try {
+          const computeResult = await computeRobotProgram();
+          return JSON.stringify({
+            computeResult,
+            requests: window.__manualComputeRequests,
+            snapshot: window.__manualComputeSnapshot,
+            dirty: state.dirty,
+            workpieceFrame: state.workpieceFrame,
+            tcpFromFlange: state.tcpFromFlange,
+            firstJoints: state.robotFrames[0].q_deg,
+            maxTcpError: state.metrics?.max_tcp_error_mm,
+            status: document.getElementById('robotStatusText').textContent
+          });
+        } finally {
+          window.fetch = window.__manualComputeOriginalFetch;
+          delete window.__manualComputeOriginalFetch;
+        }
+      })()`,
+      awaitPromise: true,
+      returnByValue: true
+    });
+    const manualCompute = JSON.parse(manualComputeEvaluation.result.value);
+    if (
+      manualCompute.computeResult !== true ||
+      manualCompute.requests.cad !== 1 ||
+      manualCompute.requests.ik !== 1 ||
+      manualCompute.dirty ||
+      Math.abs(manualCompute.workpieceFrame[0] - 960) > 0.001 ||
+      Math.abs(manualCompute.workpieceFrame[5] - 2) > 0.001 ||
+      Math.abs(manualCompute.tcpFromFlange[0] - 305) > 0.001 ||
+      Math.abs(manualCompute.tcpFromFlange[4] + 89) > 0.01 ||
+      !manualCompute.firstJoints.some(
+        (value, index) => Math.abs(value - manualCompute.snapshot.firstJoints[index]) > 0.1
+      ) ||
+      manualCompute.maxTcpError > 0.1 ||
+      !manualCompute.status.includes('Robot program ready')
+    ) {
+      throw new Error(`Manual pose compute failed: ${JSON.stringify(manualCompute)}`);
     }
 
     await send('Runtime.evaluate', {
@@ -648,40 +702,35 @@ async function main() {
     ) {
       throw new Error(`Edge picking did not finish cleanly: ${JSON.stringify(selectionFinished)}`);
     }
-    await send('Runtime.evaluate', {
-      expression: 'generateCadProgram()',
+    const selectedComputeEvaluation = await send('Runtime.evaluate', {
+      expression: `(async () => {
+        const originalFetch = window.fetch;
+        const requests = {cad: 0, ik: 0};
+        window.fetch = (input, options) => {
+          const rawUrl = typeof input === 'string' ? input : input.url;
+          const pathname = new URL(rawUrl, location.href).pathname;
+          if (pathname === '/generate-cad-toolpath') requests.cad += 1;
+          if (pathname === '/solve-robot-ik') requests.ik += 1;
+          return originalFetch(input, options);
+        };
+        try {
+          const computeResult = await computeRobotProgram();
+          return JSON.stringify({computeResult, requests});
+        } finally {
+          window.fetch = originalFetch;
+        }
+      })()`,
       awaitPromise: true,
       returnByValue: true
     });
-    const selectedGenerationEvaluation = await send('Runtime.evaluate', {
-      expression: `JSON.stringify({
-        poses: state.program.length,
-        collisionStatus: state.collisionReport?.status,
-        strategy: state.collisionReport?.strategy,
-        edgeId: state.collisionReport?.weld_edge_id,
-        reversed: state.collisionReport?.reversed,
-        selectedEdgeId: state.selectedWeldEdgeId,
-        operation: document.getElementById('pathType').value
-      })`,
-      returnByValue: true
-    });
-    const selectedGeneration = JSON.parse(selectedGenerationEvaluation.result.value);
+    const selectedCompute = JSON.parse(selectedComputeEvaluation.result.value);
     if (
-      selectedGeneration.poses < 2 ||
-      selectedGeneration.collisionStatus !== 'clear' ||
-      selectedGeneration.strategy !== 'selected_edge' ||
-      selectedGeneration.edgeId !== edgePick.edgeId ||
-      selectedGeneration.reversed !== true ||
-      selectedGeneration.selectedEdgeId !== edgePick.edgeId ||
-      selectedGeneration.operation !== 'seam_edge'
+      selectedCompute.computeResult !== true ||
+      selectedCompute.requests.cad !== 1 ||
+      selectedCompute.requests.ik !== 1
     ) {
-      throw new Error(`Selected-edge CAD path generation failed: ${JSON.stringify(selectedGeneration)}`);
+      throw new Error(`Selected-edge compute was not exactly once: ${JSON.stringify(selectedCompute)}`);
     }
-    await send('Runtime.evaluate', {
-      expression: 'computeRobotProgram()',
-      awaitPromise: true,
-      returnByValue: true
-    });
     const weldingEvaluation = await send('Runtime.evaluate', {
       expression: `JSON.stringify({
         mode: state.mode,
@@ -703,6 +752,8 @@ async function main() {
         operation: document.getElementById('pathType').value,
         selectedEdgeId: state.selectedWeldEdgeId,
         reverseWeldEdge: state.reverseWeldEdge,
+        poses: state.program.length,
+        pathCollisionStatus: state.collisionReport?.status,
         edgeObjects: cadViewer.weldEdgeObjects.length,
         selectedEdgeVisible: cadViewer.weldEdgeObjects.some(
           (line) => line.userData.weldEdgeId === state.selectedWeldEdgeId && line.visible
@@ -731,6 +782,8 @@ async function main() {
       weldingResult.operation !== 'seam_edge' ||
       weldingResult.selectedEdgeId !== edgePick.edgeId ||
       weldingResult.reverseWeldEdge !== true ||
+      weldingResult.poses < 2 ||
+      weldingResult.pathCollisionStatus !== 'clear' ||
       weldingResult.edgeObjects < 1 ||
       weldingResult.selectedEdgeVisible !== true ||
       !weldingResult.clearanceMetric.includes('mm') ||
@@ -779,9 +832,9 @@ async function main() {
     console.log(JSON.stringify({
       machining: result,
       imported: importedResult,
-      liveImported: liveImportedResult,
+      manualPoseCompute: manualCompute,
       selectedEdge,
-      selectedGeneration,
+      selectedEdgeCompute: selectedCompute,
       welding: weldingResult
     }));
     console.log(`SCREENSHOT=${screenshotPath}`);

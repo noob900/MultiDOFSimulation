@@ -262,63 +262,94 @@ async function main() {
       'Compute Robot Program button did not finish a live IK solve.'
     );
 
-    const beforeLivePose = await jsonEvaluate(send, `({
-      firstPose: state.program[0].pose,
-      firstJoints: state.robotFrames[0].q_deg,
-      revision: state.programRevision
-    })`);
+    const beforeManualPose = await jsonEvaluate(send, `(() => {
+      window.__manualComputeOriginalFetch = window.fetch;
+      window.__manualComputeRequests = {cad: 0, ik: 0};
+      window.fetch = (input, options) => {
+        const rawUrl = typeof input === 'string' ? input : input.url;
+        const pathname = new URL(rawUrl, location.href).pathname;
+        if (pathname === '/generate-cad-toolpath') window.__manualComputeRequests.cad += 1;
+        if (pathname === '/solve-robot-ik') window.__manualComputeRequests.ik += 1;
+        return window.__manualComputeOriginalFetch(input, options);
+      };
+      return {
+        firstPose: [...state.program[0].pose],
+        firstJoints: [...state.robotFrames[0].q_deg],
+        robotFrameCount: state.robotFrames.length,
+        workpieceFrame: [...state.workpieceFrame],
+        tcpFromFlange: [...state.tcpFromFlange],
+        revision: state.programRevision
+      };
+    })()`);
     await evaluate(send, `(() => {
       byId('workpieceX').value = 975;
       byId('workpieceX').dispatchEvent(new Event('input', {bubbles: true}));
       byId('workpieceC').value = 5;
       byId('workpieceC').dispatchEvent(new Event('change', {bubbles: true}));
     })()`);
-    await waitForEvaluation(
-      send,
-      "!state.computeInFlight && state.liveComputeTimer === null && !state.dirty && " +
-        "Math.abs(state.workpieceFrame[0] - 975) < 0.001 && Math.abs(state.workpieceFrame[5] - 5) < 0.001",
-      'Workpiece XYZABC did not update the live simulation.',
-      480
-    );
-    const afterWorkpiece = await jsonEvaluate(send, `({
-      frame: state.workpieceFrame,
-      firstPose: state.program[0].pose,
-      firstJoints: state.robotFrames[0].q_deg,
-      revision: state.programRevision
-    })`);
-    assert(
-      afterWorkpiece.revision > beforeLivePose.revision &&
-        Math.abs(afterWorkpiece.firstPose[0] - beforeLivePose.firstPose[0]) > 1 &&
-        afterWorkpiece.firstJoints.some((value, index) => Math.abs(value - beforeLivePose.firstJoints[index]) > 0.1),
-      'Workpiece live update did not move the path and robot',
-      {beforeLivePose, afterWorkpiece}
-    );
-
     await evaluate(send, `(() => {
       byId('tcpX').value = 315;
       byId('tcpX').dispatchEvent(new Event('input', {bubbles: true}));
       byId('tcpB').value = -88;
       byId('tcpB').dispatchEvent(new Event('change', {bubbles: true}));
     })()`);
-    await waitForEvaluation(
-      send,
-      "!state.computeInFlight && state.liveComputeTimer === null && !state.dirty && " +
-        "state.tcpFromFlange && Math.abs(state.tcpFromFlange[0] - 315) < 0.001 && " +
-        "Math.abs(state.tcpFromFlange[4] + 88) < 0.01",
-      'TCP XYZABC did not update the live simulation.',
-      480
-    );
-    const livePose = await jsonEvaluate(send, `({
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const dirtyPose = await jsonEvaluate(send, `({
+      requests: window.__manualComputeRequests,
+      dirty: state.dirty,
+      computeInFlight: state.computeInFlight,
+      revision: state.programRevision,
       workpieceFrame: state.workpieceFrame,
       tcpFromFlange: state.tcpFromFlange,
       firstJoints: state.robotFrames[0].q_deg,
+      robotFrameCount: state.robotFrames.length,
+      workpieceXInput: Number(byId('workpieceX').value),
+      tcpXInput: Number(byId('tcpX').value),
       status: byId('robotStatusText').textContent
     })`);
     assert(
-      livePose.firstJoints.some((value, index) => Math.abs(value - afterWorkpiece.firstJoints[index]) > 0.1) &&
-        livePose.status.includes('Robot program ready'),
-      'TCP live update did not change robot IK',
-      livePose
+      dirtyPose.requests.cad === 0 && dirtyPose.requests.ik === 0 &&
+        dirtyPose.dirty && !dirtyPose.computeInFlight &&
+        dirtyPose.revision > beforeManualPose.revision &&
+        dirtyPose.workpieceXInput === 975 && dirtyPose.tcpXInput === 315 &&
+        JSON.stringify(dirtyPose.workpieceFrame) === JSON.stringify(beforeManualPose.workpieceFrame) &&
+        JSON.stringify(dirtyPose.tcpFromFlange) === JSON.stringify(beforeManualPose.tcpFromFlange) &&
+        JSON.stringify(dirtyPose.firstJoints) === JSON.stringify(beforeManualPose.firstJoints) &&
+        dirtyPose.robotFrameCount === beforeManualPose.robotFrameCount &&
+        dirtyPose.status.includes('Press Compute'),
+      'Pose edits should only mark the solved program stale',
+      {beforeManualPose, dirtyPose}
+    );
+
+    await evaluate(send, "byId('computeRobot').click()");
+    await waitForEvaluation(
+      send,
+      "!state.computeInFlight && !state.dirty && Math.abs(state.workpieceFrame[0] - 975) < 0.001 && " +
+        "Math.abs(state.workpieceFrame[5] - 5) < 0.001 && Math.abs(state.tcpFromFlange[0] - 315) < 0.001 && " +
+        "Math.abs(state.tcpFromFlange[4] + 88) < 0.01",
+      'Explicit Compute did not apply the edited workpiece and TCP poses.'
+    );
+    const manualPose = await jsonEvaluate(send, `(() => {
+      const result = {
+        requests: window.__manualComputeRequests,
+        workpieceFrame: state.workpieceFrame,
+        tcpFromFlange: state.tcpFromFlange,
+        firstJoints: state.robotFrames[0].q_deg,
+        dirty: state.dirty,
+        status: byId('robotStatusText').textContent
+      };
+      window.fetch = window.__manualComputeOriginalFetch;
+      delete window.__manualComputeOriginalFetch;
+      return result;
+    })()`);
+    assert(
+      manualPose.requests.cad === 0 && manualPose.requests.ik === 1 && !manualPose.dirty &&
+        manualPose.firstJoints.some(
+          (value, index) => Math.abs(value - beforeManualPose.firstJoints[index]) > 0.1
+        ) &&
+        manualPose.status.includes('Robot program ready'),
+      'One Compute click should perform exactly one updated IK solve',
+      manualPose
     );
 
     const cameraResult = await jsonEvaluate(send, `(async () => {
@@ -446,7 +477,7 @@ async function main() {
       controls: requiredControls.length,
       calculator,
       welding,
-      livePose,
+      manualPose,
       solvedFrames: project.solved_robot_frames.length,
       downloads: [path.basename(csvPath), path.basename(jsonPath)],
       reset,

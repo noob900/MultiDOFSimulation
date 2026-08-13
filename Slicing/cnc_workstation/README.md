@@ -77,14 +77,14 @@ Program start/end poses are workpiece-local and are transformed through this
 frame before IK. If no CAD model is imported, the fallback stock box uses the
 same workpiece frame.
 
-Workpiece and TCP XYZABC fields update live. Input is debounced while typing;
-after the value is committed, geometry-driven path generation, IK, frames,
-tool placement, and collision checks run automatically without pressing
-Compute. A revision guard discards stale results when coordinates are edited
-again before an earlier solve finishes. While a calculation is active, the
-Compute button becomes **Cancel Compute**, and the status line reports the
-current stage and elapsed time. CAD-path and IK requests have bounded deadlines
-so the interface cannot remain in a computing state indefinitely.
+Workpiece and TCP XYZABC fields preview placement immediately, but they never
+start path generation or IK. Any changed input marks the previous result stale;
+press **Compute** once when the complete setup is ready. That single action
+performs one path-generation stage and one IK stage. While a calculation is
+active, the Compute and playback Stop buttons become **Stop Compute**, and the
+status line reports the current stage and elapsed time. Stop signals both the
+browser and Python worker, and CAD-path and IK requests also have bounded
+deadlines.
 
 ## CAD Placement Viewport
 
@@ -97,8 +97,8 @@ XYZ translation arrows and **Rotate** shows rotation rings. Transform space can
 be World or Local, with optional fine/normal/coarse snapping. Clicking the
 workpiece or tool also selects it. During a drag, the mesh, toolpath, frame,
 and matching XYZABC fields move immediately. Releasing the handle commits the
-pose and automatically recalculates CAD path generation, IK, tool placement,
-and welding collision clearance.
+pose and marks the previous solution stale. Press **Compute** to regenerate the
+path, IK, tool placement, and welding collision clearance from that placement.
 
 The Three.js runtime and controls are pinned in `web/vendor`, so the viewport
 does not require a CDN or internet connection while the local server runs.
@@ -181,9 +181,10 @@ node Slicing\cnc_workstation\tests\interaction_audit.mjs
 
 The smoke test covers machining, real STL import, collision-checked welding,
 and mobile layout. The CAD audit checks nonblank robot pixels, wheel zoom,
-placement gizmo settings, workpiece/TCP commits, live IK recomputation, and
-animated robot mesh movement. The interaction audit clicks calculators, unit
-and mode controls, camera views, playback controls, tabs, visibility toggles,
+placement gizmo settings, workpiece/TCP commits that stay stale until an
+explicit Compute, and animated robot mesh movement. The interaction audit
+clicks calculators, unit and mode controls, camera views, playback controls,
+tabs, visibility toggles,
 Reset, and both export buttons while checking browser exceptions and failed
 network requests. The Python tests exercise every CAD machining and welding
 strategy.

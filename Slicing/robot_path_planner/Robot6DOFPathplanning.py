@@ -296,13 +296,21 @@ class RobotModel:
         blend = blend * blend * (3.0 - 2.0 * blend)
         return [self.home_q * (1.0 - value) + self.target_q * value for value in blend]
 
-    def solve_ik_path(self, target_frames_mm: list[np.ndarray]) -> list[np.ndarray]:
+    def solve_ik_path(
+        self,
+        target_frames_mm: list[np.ndarray],
+        cancel_check=None,
+    ) -> list[np.ndarray]:
         q_values = []
         seed = self.home_q.copy()
         for index, tcp_target_frame_mm in enumerate(target_frames_mm):
+            if cancel_check is not None:
+                cancel_check()
             ik_target_frame_mm = tcp_target_frame_mm @ np.linalg.inv(self.tcp_from_ik_end_mm)
             ik_target_frame_m = self.frame_mm_to_m(ik_target_frame_mm)
-            q, _, _ = self.solve_ik(ik_target_frame_m, seed)
+            q, _, _ = self.solve_ik(ik_target_frame_m, seed, cancel_check)
+            if cancel_check is not None:
+                cancel_check()
             actual_tcp_frame_mm = self.tcp_frame_mm(q)
             position_error_mm = float(
                 np.linalg.norm(actual_tcp_frame_mm[:3, 3] - tcp_target_frame_mm[:3, 3])
@@ -320,7 +328,12 @@ class RobotModel:
             seed = q
         return q_values
 
-    def solve_ik(self, target_frame: np.ndarray, seed: np.ndarray) -> tuple[np.ndarray, float, float]:
+    def solve_ik(
+        self,
+        target_frame: np.ndarray,
+        seed: np.ndarray,
+        cancel_check=None,
+    ) -> tuple[np.ndarray, float, float]:
         best_q = seed.copy()
         best_position_error = float("inf")
         best_rotation_error = float("inf")
@@ -328,7 +341,14 @@ class RobotModel:
         front_seed[0] = 0.0
         seed_candidates = [seed, front_seed, self.home_q, np.zeros(self.robot.n)]
         for candidate in seed_candidates:
-            q, position_error, rotation_error, score = self.solve_ik_candidate(target_frame, seed, candidate)
+            if cancel_check is not None:
+                cancel_check()
+            q, position_error, rotation_error, score = self.solve_ik_candidate(
+                target_frame,
+                seed,
+                candidate,
+                cancel_check,
+            )
             if score < self.ik_score(best_q, seed, best_position_error, best_rotation_error):
                 best_q = q
                 best_position_error = position_error
@@ -338,8 +358,15 @@ class RobotModel:
 
         if best_position_error * MM_PER_METER > IK_RECOVERY_ERROR_MM:
             for candidate_deg in IK_RECOVERY_SEEDS_DEG:
+                if cancel_check is not None:
+                    cancel_check()
                 candidate = self.joint_values(candidate_deg)
-                q, position_error, rotation_error, score = self.solve_ik_candidate(target_frame, seed, candidate)
+                q, position_error, rotation_error, score = self.solve_ik_candidate(
+                    target_frame,
+                    seed,
+                    candidate,
+                    cancel_check,
+                )
                 if score < self.ik_score(best_q, seed, best_position_error, best_rotation_error):
                     best_q = q
                     best_position_error = position_error
@@ -347,8 +374,14 @@ class RobotModel:
         return best_q, best_position_error, best_rotation_error
 
     def solve_ik_candidate(
-        self, target_frame: np.ndarray, seed: np.ndarray, candidate: np.ndarray
+        self,
+        target_frame: np.ndarray,
+        seed: np.ndarray,
+        candidate: np.ndarray,
+        cancel_check=None,
     ) -> tuple[np.ndarray, float, float, float]:
+        if cancel_check is not None:
+            cancel_check()
         solution = self.robot.ikine_LM(
             SE3(target_frame),
             end=IK_END_LINK,
@@ -359,6 +392,8 @@ class RobotModel:
             joint_limits=True,
             method="chan",
         )
+        if cancel_check is not None:
+            cancel_check()
         q = self.wrapped_joints(solution.q)
         actual = self.robot.fkine(q, end=IK_END_LINK).A
         position_error = float(np.linalg.norm(actual[:3, 3] - target_frame[:3, 3]))
@@ -794,6 +829,7 @@ class RobotHtmlSimulator:
         mesh_reduction: float = MESH_REDUCTION,
         animation_frames: int = ANIMATION_FRAMES,
         animation_frame_ms: int = ANIMATION_FRAME_MS,
+        cancel_check=None,
     ):
         self.robot_model = robot_model
         self.output_path = output_path
@@ -801,15 +837,26 @@ class RobotHtmlSimulator:
         self.surface_path = surface_path
         self.mesh_reduction = mesh_reduction
         self.animation_frame_ms = animation_frame_ms
+        self.cancel_check = cancel_check
+        self.check_cancelled()
         self.target_frames = self.surface_path.target_frames() if self.surface_path is not None else []
         self.meshes: list[tuple[str, pv.PolyData]] = []
         self.frame_links = self.robot_model.frame_links()
         self.animated_trace_indices: list[int] = []
         self.path_trace_indices: list[int] = []
-        self.robot_motion_q = self.robot_model.solve_ik_path(self.target_frames) if self.target_frames else []
+        self.robot_motion_q = (
+            self.robot_model.solve_ik_path(self.target_frames, self.cancel_check)
+            if self.target_frames
+            else []
+        )
+        self.check_cancelled()
         self.animation_frames = self.path_frame_count(animation_frames)
         self.playback_q = self.interpolate_joint_path(self.robot_motion_q, self.animation_frames)
         self.playback_target_frames = self.interpolate_target_frames(self.target_frames, self.animation_frames)
+
+    def check_cancelled(self) -> None:
+        if self.cancel_check is not None:
+            self.cancel_check()
 
     def path_frame_count(self, fallback_count: int) -> int:
         if self.surface_path is None:
@@ -827,6 +874,7 @@ class RobotHtmlSimulator:
         q_array = np.asarray(q_values, dtype=float)
         interpolated = []
         for position in playback_positions:
+            self.check_cancelled()
             upper = int(np.searchsorted(source_positions, position, side="right"))
             upper = min(max(upper, 1), len(source_positions) - 1)
             lower = upper - 1
@@ -846,6 +894,7 @@ class RobotHtmlSimulator:
         playback_positions = np.linspace(0.0, 1.0, frame_count)
         interpolated = []
         for position in playback_positions:
+            self.check_cancelled()
             upper = int(np.searchsorted(source_positions, position, side="right"))
             upper = min(max(upper, 1), len(source_positions) - 1)
             lower = upper - 1
@@ -857,7 +906,9 @@ class RobotHtmlSimulator:
         return interpolated
 
     def figure(self) -> go.Figure:
+        self.check_cancelled()
         figure = go.Figure(data=self.initial_traces(), frames=self.animation_data())
+        self.check_cancelled()
         figure.update_layout(
             title="KR10 Robot HTML Simulation",
             scene=dict(
@@ -895,6 +946,7 @@ class RobotHtmlSimulator:
             print(f"Open this file manually: {self.output_path.resolve()}")
 
     def initial_traces(self) -> list[go.BaseTraceType]:
+        self.check_cancelled()
         traces: list[go.BaseTraceType] = [self.floor_trace()]
         traces.extend(self.axis_traces(xyzabc_frame_mm(WCS_XYZABC), WCS_FRAME_LENGTH_MM, "WCS"))
         self.add_workobject_traces(traces)
@@ -910,12 +962,14 @@ class RobotHtmlSimulator:
 
     def add_robot_mesh_traces(self, traces: list[go.BaseTraceType]) -> None:
         for link_name, mesh_path, color in self.robot_model.visual_links():
+            self.check_cancelled()
             mesh = self.load_mesh(mesh_path)
             transform = self.robot_model.visual_frame_mm(self.initial_robot_q(), link_name)
             self.meshes.append((link_name, mesh))
             traces.append(self.mesh_trace(mesh, transform, color, link_name))
             self.animated_trace_indices.append(len(traces) - 1)
         for link_name, mesh, color in self.robot_model.generated_visual_meshes():
+            self.check_cancelled()
             transform = self.robot_model.visual_frame_mm(self.initial_robot_q(), link_name)
             self.meshes.append((link_name, mesh))
             traces.append(self.mesh_trace(mesh, transform, color, link_name))
@@ -923,6 +977,7 @@ class RobotHtmlSimulator:
 
     def add_robot_frame_traces(self, traces: list[go.BaseTraceType]) -> None:
         for link_name, length in self.frame_links:
+            self.check_cancelled()
             transform = self.robot_model.display_frame_mm(self.initial_robot_q(), link_name)
             traces.extend(self.axis_traces(transform, length, link_name))
             self.animated_trace_indices.extend([len(traces) - 3, len(traces) - 2, len(traces) - 1])
@@ -964,6 +1019,7 @@ class RobotHtmlSimulator:
 
     def add_static_path_frame_traces(self, traces: list[go.BaseTraceType]) -> None:
         for index, frame in enumerate(self.surface_path.frames):
+            self.check_cancelled()
             if index % max(1, PATH_FRAME_DISPLAY_STEP):
                 continue
             traces.extend(self.axis_traces(frame, PATH_FRAME_LENGTH_MM, f"Path frame {index}"))
@@ -971,6 +1027,7 @@ class RobotHtmlSimulator:
     def animation_data(self) -> list[go.Frame]:
         frames = []
         for index in range(self.animation_frames):
+            self.check_cancelled()
             frames.append(
                 go.Frame(
                     name=str(index),
@@ -989,9 +1046,11 @@ class RobotHtmlSimulator:
     def robot_frame_traces(self, q: np.ndarray) -> list[go.BaseTraceType]:
         traces: list[go.BaseTraceType] = []
         for link_name, mesh in self.meshes:
+            self.check_cancelled()
             transform = self.robot_model.visual_frame_mm(q, link_name)
             traces.append(self.mesh_frame_trace(mesh, transform))
         for link_name, length in self.frame_links:
+            self.check_cancelled()
             transform = self.robot_model.display_frame_mm(q, link_name)
             traces.extend(self.axis_frame_traces(transform, length))
         return traces

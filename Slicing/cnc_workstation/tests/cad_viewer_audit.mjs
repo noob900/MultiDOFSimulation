@@ -180,13 +180,18 @@ async function main() {
       send,
       'cadViewer.camera.position.distanceTo(cadViewer.orbitControls.target)'
     ));
-    await send('Input.dispatchMouseEvent', {
-      type: 'mouseWheel',
-      x: viewerRect.x + viewerRect.width * 0.55,
-      y: viewerRect.y + viewerRect.height * 0.5,
-      deltaX: 0,
-      deltaY: -280
-    });
+    await evaluate(send, `(() => {
+      const canvas = cadViewer.renderer.domElement;
+      const rect = canvas.getBoundingClientRect();
+      canvas.dispatchEvent(new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        clientX: rect.left + rect.width * 0.55,
+        clientY: rect.top + rect.height * 0.5,
+        deltaX: 0,
+        deltaY: -280
+      }));
+    })()`);
     await new Promise((resolve) => setTimeout(resolve, 300));
     const zoomAfter = Number(await evaluate(
       send,
@@ -216,6 +221,24 @@ async function main() {
       transformSettings
     );
 
+    const manualBefore = JSON.parse(await evaluate(send, `(() => {
+      window.__manualComputeOriginalFetch = window.fetch;
+      window.__manualComputeRequests = {cad: 0, ik: 0};
+      window.fetch = (input, options) => {
+        const rawUrl = typeof input === 'string' ? input : input.url;
+        const pathname = new URL(rawUrl, location.href).pathname;
+        if (pathname === '/generate-cad-toolpath') window.__manualComputeRequests.cad += 1;
+        if (pathname === '/solve-robot-ik') window.__manualComputeRequests.ik += 1;
+        return window.__manualComputeOriginalFetch(input, options);
+      };
+      return JSON.stringify({
+        workpieceFrame: [...state.workpieceFrame],
+        tcpFromFlange: [...state.tcpFromFlange],
+        firstJoints: [...state.robotFrames[0].q_deg],
+        robotFrameCount: state.robotFrames.length
+      });
+    })()`));
+
     const workpiecePreview = JSON.parse(await evaluate(send, `(() => {
       cadViewer.selectTarget('workpiece');
       cadViewer.beginTransform();
@@ -232,35 +255,35 @@ async function main() {
     assert(
       Math.abs(workpiecePreview.rootY - 20) < 0.001 &&
         Math.abs(workpiecePreview.inputY - 20) < 0.001 &&
-        workpiecePreview.dirty === true &&
+        workpiecePreview.dirty === false &&
         workpiecePreview.selected === 'workpiece',
       'Workpiece did not move immediately with the CAD gizmo',
       workpiecePreview
     );
     await evaluate(send, 'cadViewer.commitTransform()');
-    try {
-      await waitFor(
-        send,
-        '!state.computeInFlight && state.liveComputeTimer === null && !state.dirty && ' +
-          'Math.abs(state.workpieceFrame[1] - 20) < 0.001',
-        'Workpiece gizmo change did not recompute the robot program.'
-      );
-    } catch (error) {
-      const debugState = await evaluate(send, `JSON.stringify({
-        computeInFlight: state.computeInFlight,
-        liveComputeTimer: state.liveComputeTimer,
-        liveComputePending: state.liveComputePending,
-        dirty: state.dirty,
-        revision: state.programRevision,
-        workpieceInput: readValues(workpiecePoseInputs),
-        workpieceFrame: state.workpieceFrame,
-        status: document.getElementById('robotStatusText').textContent,
-        messages: state.messages.slice(0, 3)
-      })`);
-      throw new Error(`${error.message} ${debugState}`);
-    }
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const afterWorkpieceEdit = JSON.parse(await evaluate(send, `JSON.stringify({
+      requests: window.__manualComputeRequests,
+      computeInFlight: state.computeInFlight,
+      dirty: state.dirty,
+      workpieceInput: readValues(workpiecePoseInputs),
+      workpieceFrame: state.workpieceFrame,
+      firstJoints: state.robotFrames[0].q_deg,
+      robotFrameCount: state.robotFrames.length,
+      status: document.getElementById('robotStatusText').textContent
+    })`));
+    assert(
+      afterWorkpieceEdit.requests.cad === 0 && afterWorkpieceEdit.requests.ik === 0 &&
+        !afterWorkpieceEdit.computeInFlight && afterWorkpieceEdit.dirty &&
+        Math.abs(afterWorkpieceEdit.workpieceInput[1] - 20) < 0.001 &&
+        JSON.stringify(afterWorkpieceEdit.workpieceFrame) === JSON.stringify(manualBefore.workpieceFrame) &&
+        JSON.stringify(afterWorkpieceEdit.firstJoints) === JSON.stringify(manualBefore.firstJoints) &&
+        afterWorkpieceEdit.robotFrameCount === manualBefore.robotFrameCount &&
+        afterWorkpieceEdit.status.includes('Press Compute'),
+      'Workpiece gizmo commit should preview and mark the result stale without computing',
+      {manualBefore, afterWorkpieceEdit}
+    );
 
-    const tcpBefore = JSON.parse(await evaluate(send, 'JSON.stringify(state.robotFrames[0].q_deg)'));
     await evaluate(send, `(() => {
       const desired = readValues(tcpPoseInputs);
       desired[4] += 5;
@@ -270,13 +293,38 @@ async function main() {
       cadViewer.changeTransform();
       cadViewer.commitTransform();
     })()`);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const afterTcpEdit = JSON.parse(await evaluate(send, `JSON.stringify({
+      requests: window.__manualComputeRequests,
+      computeInFlight: state.computeInFlight,
+      dirty: state.dirty,
+      workpieceFrame: state.workpieceFrame,
+      tcpFromFlange: state.tcpFromFlange,
+      tcpInputs: readValues(tcpPoseInputs),
+      firstJoints: state.robotFrames[0].q_deg,
+      status: document.getElementById('robotStatusText').textContent
+    })`));
+    assert(
+      afterTcpEdit.requests.cad === 0 && afterTcpEdit.requests.ik === 0 &&
+        !afterTcpEdit.computeInFlight && afterTcpEdit.dirty &&
+        Math.abs(afterTcpEdit.tcpInputs[4] + 85) < 0.01 &&
+        JSON.stringify(afterTcpEdit.workpieceFrame) === JSON.stringify(manualBefore.workpieceFrame) &&
+        JSON.stringify(afterTcpEdit.tcpFromFlange) === JSON.stringify(manualBefore.tcpFromFlange) &&
+        JSON.stringify(afterTcpEdit.firstJoints) === JSON.stringify(manualBefore.firstJoints) &&
+        afterTcpEdit.status.includes('Press Compute'),
+      'TCP gizmo commit should preview and mark the result stale without computing',
+      {manualBefore, afterTcpEdit}
+    );
+
+    await evaluate(send, "document.getElementById('computeRobot').click()");
     await waitFor(
       send,
-      '!state.computeInFlight && state.liveComputeTimer === null && !state.dirty && ' +
+      '!state.computeInFlight && !state.dirty && Math.abs(state.workpieceFrame[1] - 20) < 0.001 && ' +
         'Math.abs(state.tcpFromFlange[4] + 85) < 0.01',
-      'TCP gizmo change did not recompute the robot program.'
+      'Explicit Compute did not apply the gizmo-edited poses.'
     );
     const placement = JSON.parse(await evaluate(send, `JSON.stringify({
+      requests: window.__manualComputeRequests,
       workpiece: state.workpieceFrame,
       tcp: state.tcpFromFlange,
       tcpInputs: readValues(tcpPoseInputs),
@@ -285,9 +333,18 @@ async function main() {
       attached: cadViewer.transformControls.object?.name,
       status: document.getElementById('robotStatusText').textContent
     })`));
+    await evaluate(send, `(() => {
+      window.fetch = window.__manualComputeOriginalFetch;
+      delete window.__manualComputeOriginalFetch;
+    })()`);
+    assert(
+      placement.requests.cad === 0 && placement.requests.ik === 1,
+      'One Compute click should perform exactly one IK request after gizmo edits',
+      placement
+    );
     assert(Math.abs(placement.tcp[4] + 85) < 0.01, 'TCP rotation was not retained', placement);
     assert(
-      placement.joints.some((value, index) => Math.abs(value - tcpBefore[index]) > 0.05),
+      placement.joints.some((value, index) => Math.abs(value - manualBefore.firstJoints[index]) > 0.05),
       'TCP rotation did not produce a new IK solution',
       placement
     );
