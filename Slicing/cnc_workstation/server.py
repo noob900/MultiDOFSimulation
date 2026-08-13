@@ -1821,6 +1821,40 @@ class CncRobotSimulation:
         )
         self.solve_lock = threading.Lock()
 
+    def validate_home_joints(self, home_joints: object) -> np.ndarray:
+        requested = (
+            robot_sim.ROBOT_HOME_Q_DEG
+            if home_joints is None
+            else home_joints
+        )
+        try:
+            values = np.asarray(requested, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "homeJoints must contain exactly six finite joint values in degrees."
+            ) from exc
+        if values.shape != (6,) or not np.all(np.isfinite(values)):
+            raise ValueError(
+                "homeJoints must contain exactly six finite joint values in degrees."
+            )
+        limits = np.asarray(self.robot_model.robot.qlim, dtype=float)
+        if limits.shape != (2, 6):
+            raise ValueError("The robot model does not provide limits for all six joints.")
+        values_rad = np.radians(values)
+        tolerance = 1e-9
+        invalid = np.flatnonzero(
+            (values_rad < limits[0] - tolerance)
+            | (values_rad > limits[1] + tolerance)
+        )
+        if len(invalid):
+            index = int(invalid[0])
+            lower_deg, upper_deg = np.degrees(limits[:, index])
+            raise ValueError(
+                f"homeJoints J{index + 1} must be between "
+                f"{lower_deg:g} and {upper_deg:g} degrees."
+            )
+        return values.copy()
+
     def solve(
         self,
         poses: list[list[float]],
@@ -1831,6 +1865,7 @@ class CncRobotSimulation:
         tcp_pose: list[float] | None = None,
         use_program_orientation: bool = False,
         welding_clearance_mm: float = DEFAULT_WELDING_CLEARANCE_MM,
+        home_joints: list[float] | None = None,
         cancellation: ComputeCancellation | None = None,
     ) -> dict:
         if cancellation is not None:
@@ -1853,6 +1888,7 @@ class CncRobotSimulation:
             raise ValueError(
                 f"Torch clearance must be between 0 and {MAX_WELDING_CLEARANCE_MM:g} mm."
             )
+        home_joints_deg = self.validate_home_joints(home_joints)
 
         if not self.solve_lock.acquire(blocking=False):
             raise RuntimeError(
@@ -1861,17 +1897,26 @@ class CncRobotSimulation:
         try:
             if cancellation is not None:
                 cancellation.checkpoint()
-            self.robot_model.configure_tool(mode, tcp_values)
-            return self.solve_configured(
-                pose_values,
-                unit_mode,
-                feed_rate,
-                stock,
-                mode,
-                use_program_orientation,
-                welding_clearance_mm,
-                cancellation,
-            )
+            previous_home_joints_deg = self.robot_model.home_q_deg
+            try:
+                self.robot_model.set_home_joints_deg(home_joints_deg)
+                self.robot_model.configure_tool(mode, tcp_values)
+                result = self.solve_configured(
+                    pose_values,
+                    unit_mode,
+                    feed_rate,
+                    stock,
+                    mode,
+                    use_program_orientation,
+                    welding_clearance_mm,
+                    cancellation,
+                )
+                result["home_joints_deg"] = [
+                    float(value) for value in home_joints_deg
+                ]
+                return result
+            finally:
+                self.robot_model.set_home_joints_deg(previous_home_joints_deg)
         finally:
             self.solve_lock.release()
 
@@ -1924,11 +1969,18 @@ class CncRobotSimulation:
                     cancellation,
                 )
             )
+        playback_frames = self.serialize_playback_frames(
+            simulator,
+            sampled_indices,
+            unit_mode,
+            cancellation,
+        )
         metrics, warnings = self.simulation_metrics(
             pose_values,
             target_frames,
             solved_targets,
             q_values,
+            simulator.playback_q,
             feed_rate,
             unit_mode,
             collision_report,
@@ -1945,6 +1997,7 @@ class CncRobotSimulation:
             "ok": True,
             "mode": mode,
             "frames": frames,
+            "playback_frames": playback_frames,
             "figure": figure,
             "metrics": metrics,
             "warnings": warnings,
@@ -1955,6 +2008,53 @@ class CncRobotSimulation:
             "workpiece_frame": frame_xyzabc(workpiece_pose, unit_mode),
             "tcp_from_flange": frame_xyzabc(self.robot_model.tcp_from_flange_mm, unit_mode),
         }
+
+    def serialize_playback_frames(
+        self,
+        simulator: robot_sim.RobotHtmlSimulator,
+        sampled_indices: list[int],
+        unit_mode: str,
+        cancellation: ComputeCancellation | None = None,
+    ) -> list[dict]:
+        frames = []
+        for playback_index, (q, target, phase, process_index) in enumerate(
+            zip(
+                simulator.playback_q,
+                simulator.playback_target_frames,
+                simulator.playback_phases,
+                simulator.playback_process_indices,
+            )
+        ):
+            if cancellation is not None:
+                cancellation.checkpoint()
+            process_active = process_index is not None
+            program_index = (
+                sampled_indices[int(process_index)]
+                if process_active
+                else None
+            )
+            frame = self.robot_frame(
+                q,
+                unit_mode,
+                program_index,
+                np.asarray(frame_xyzabc(target, unit_mode), dtype=float),
+                cancellation,
+            )
+            frame.update(
+                {
+                    "playback_index": int(playback_index),
+                    "process_frame_index": (
+                        int(process_index) if process_active else None
+                    ),
+                    "phase": phase,
+                    "process_active": process_active,
+                    "process_state": "on" if process_active else "off",
+                }
+            )
+            frames.append(frame)
+        if len(frames) != simulator.animation_frames:
+            raise RuntimeError("Robot playback readout frames are not aligned.")
+        return frames
 
     def robot_simulator(
         self,
@@ -2007,9 +2107,13 @@ class CncRobotSimulation:
 
         workpiece_frame = self.workpiece_frame(stock, unit_mode)
         workpiece_from_world = np.linalg.inv(workpiece_frame)
+        checked_q = self.densify_joint_playback(
+            simulator.playback_q,
+            cancellation,
+        )
         playback_frames = [
             workpiece_from_world @ self.robot_model.tcp_frame_mm(q)
-            for q in simulator.playback_q
+            for q in checked_q
         ]
         if cancellation is not None:
             cancellation.checkpoint()
@@ -2023,11 +2127,61 @@ class CncRobotSimulation:
         report["validation"] = "actual_ik_playback"
         return report
 
+    def densify_joint_playback(
+        self,
+        q_values: list[np.ndarray],
+        cancellation: ComputeCancellation | None = None,
+    ) -> list[np.ndarray]:
+        """Subdivide executed joint motion before checking the torch sweep.
+
+        The rendered Home transitions intentionally use relatively few frames.
+        Collision validation must not assume that those display samples describe
+        the complete swept motion, so each joint-space segment is subdivided by
+        both joint rotation and actual TCP travel before forward kinematics is
+        evaluated by ``validate_welding_playback``.
+        """
+        if not q_values:
+            return []
+        if len(q_values) == 1:
+            return [np.asarray(q_values[0], dtype=float).copy()]
+
+        dense: list[np.ndarray] = []
+        maximum_joint_step = np.radians(WELDING_SWEEP_ANGULAR_STEP_DEG)
+        for start_value, end_value in zip(q_values[:-1], q_values[1:]):
+            if cancellation is not None:
+                cancellation.checkpoint()
+            start = np.asarray(start_value, dtype=float)
+            end = np.asarray(end_value, dtype=float)
+            joint_distance = float(np.max(np.abs(end - start)))
+            start_tcp = self.robot_model.tcp_frame_mm(start)
+            end_tcp = self.robot_model.tcp_frame_mm(end)
+            linear_distance = float(
+                np.linalg.norm(end_tcp[:3, 3] - start_tcp[:3, 3])
+            )
+            steps = max(
+                1,
+                int(
+                    np.ceil(
+                        max(
+                            joint_distance / maximum_joint_step,
+                            linear_distance / WELDING_SWEEP_LINEAR_STEP_MM,
+                        )
+                    )
+                ),
+            )
+            for step in range(steps):
+                if cancellation is not None and step % 32 == 0:
+                    cancellation.checkpoint()
+                blend = step / steps
+                dense.append(start * (1.0 - blend) + end * blend)
+        dense.append(np.asarray(q_values[-1], dtype=float).copy())
+        return dense
+
     def robot_frame(
         self,
         q: np.ndarray,
         unit_mode: str,
-        program_index: int,
+        program_index: int | None,
         programmed_pose: np.ndarray,
         cancellation: ComputeCancellation | None = None,
     ) -> dict:
@@ -2044,7 +2198,7 @@ class CncRobotSimulation:
         tcp_frame = self.robot_model.tcp_frame_mm(q)
         flange_frame = self.robot_model.display_frame_mm(q, robot_sim.FLANGE_LINK)
         return {
-            "program_index": int(program_index),
+            "program_index": int(program_index) if program_index is not None else None,
             "pose": [float(value) for value in programmed_pose],
             "joints": joints,
             "tcp": convert_point_from_mm(tcp_frame[:3, 3], unit_mode),
@@ -2063,6 +2217,7 @@ class CncRobotSimulation:
         target_frames: list[np.ndarray],
         solved_targets: list[np.ndarray],
         q_values: list[np.ndarray],
+        playback_q_values: list[np.ndarray],
         feed_rate: float,
         unit_mode: str,
         collision_report: dict | None,
@@ -2078,11 +2233,9 @@ class CncRobotSimulation:
             feed_mm_min = DEFAULT_FEED_MM_MIN
         cycle_time_s = travel_mm / feed_mm_min * 60.0
 
-        q_array = np.asarray(q_values, dtype=float)
-        if len(q_array) > 1:
-            joint_steps_deg = np.degrees(
-                np.abs(np.asarray([self.robot_model.wrapped_joints(delta) for delta in np.diff(q_array, axis=0)]))
-            )
+        playback_q_array = np.asarray(playback_q_values, dtype=float)
+        if len(playback_q_array) > 1:
+            joint_steps_deg = np.degrees(np.abs(np.diff(playback_q_array, axis=0)))
             max_joint_step_deg = float(np.max(joint_steps_deg))
         else:
             max_joint_step_deg = 0.0
@@ -2097,9 +2250,9 @@ class CncRobotSimulation:
 
         q_limits = np.asarray(self.robot_model.robot.qlim, dtype=float)
         joint_margin_deg = None
-        if q_limits.shape == (2, self.robot_model.robot.n) and len(q_array):
-            lower_margin = q_array - q_limits[0]
-            upper_margin = q_limits[1] - q_array
+        if q_limits.shape == (2, self.robot_model.robot.n) and len(playback_q_array):
+            lower_margin = playback_q_array - q_limits[0]
+            upper_margin = q_limits[1] - playback_q_array
             joint_margin_deg = float(np.degrees(np.min(np.minimum(lower_margin, upper_margin))))
 
         travel_display = travel_mm / MM_PER_INCH if unit_mode == "imperial" else travel_mm
@@ -2114,12 +2267,7 @@ class CncRobotSimulation:
         metrics = {
             "program_poses": int(len(pose_values)),
             "ik_poses": int(len(q_values)),
-            "animation_frames": int(
-                max(
-                    WORKSTATION_PLAYBACK_FRAMES,
-                    min(len(target_frames), robot_sim.MAX_IK_FRAMES),
-                )
-            ),
+            "animation_frames": int(len(playback_q_values)),
             "travel": travel_display,
             "travel_unit": "in" if unit_mode == "imperial" else "mm",
             "cycle_time_s": cycle_time_s,
@@ -2399,6 +2547,7 @@ class Handler(BaseHTTPRequestHandler):
             stock = payload.get("stock")
             mode = payload.get("mode", "machining")
             tcp_pose = payload.get("tcpPose")
+            home_joints = payload.get("homeJoints")
             use_program_orientation = bool(payload.get("useProgramOrientation", False))
             welding_clearance = float(
                 payload.get("weldingClearanceMm", DEFAULT_WELDING_CLEARANCE_MM)
@@ -2413,6 +2562,7 @@ class Handler(BaseHTTPRequestHandler):
                     tcp_pose,
                     use_program_orientation,
                     welding_clearance,
+                    home_joints,
                     cancellation,
                 )
             self.send_json(200, result)

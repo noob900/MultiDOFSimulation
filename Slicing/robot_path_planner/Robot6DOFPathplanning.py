@@ -47,6 +47,7 @@ ANIMATION_FPS = 60
 ANIMATION_DURATION_S = 5.0
 ANIMATION_FRAMES = int(ANIMATION_FPS * ANIMATION_DURATION_S)
 ANIMATION_FRAME_MS = round(1000 / ANIMATION_FPS)
+HOME_TRANSITION_FRAMES = 15
 MM_PER_METER = 1000.0
 METER_PER_MM = 0.001
 STL_UNITS_TO_MM = 1.0
@@ -193,6 +194,45 @@ class RobotModel:
             return np.radians(np.asarray(joint_deg, dtype=float))
         return np.zeros(self.robot.n)
 
+    def set_home_joints_deg(self, joint_deg) -> None:
+        values = np.asarray(joint_deg, dtype=float)
+        if values.shape != (self.robot.n,) or not np.all(np.isfinite(values)):
+            raise ValueError(f"Home position must contain {self.robot.n} finite joint values.")
+        self.home_q_deg = tuple(float(value) for value in values)
+        self.home_q = np.radians(values)
+
+    def closest_equivalent_joints(
+        self,
+        q: np.ndarray,
+        reference: np.ndarray,
+    ) -> np.ndarray:
+        """Choose legal revolutions closest to ``reference`` without wrapping axes.
+
+        Wrist axes such as KUKA J6 can legally exceed 180 degrees.  Keeping the
+        selected revolution here prevents an exact home value such as 240
+        degrees from being silently converted to -120 degrees.
+        """
+        values = np.asarray(q, dtype=float).copy()
+        reference_values = np.asarray(reference, dtype=float)
+        limits = np.asarray(self.robot.qlim, dtype=float)
+        if limits.shape != (2, self.robot.n):
+            return values
+        period = 2.0 * np.pi
+        for index, value in enumerate(values):
+            lower = float(limits[0, index])
+            upper = float(limits[1, index])
+            if not np.isfinite(lower) or not np.isfinite(upper):
+                continue
+            minimum_turn = int(np.ceil((lower - value) / period - 1e-12))
+            maximum_turn = int(np.floor((upper - value) / period + 1e-12))
+            if minimum_turn > maximum_turn:
+                continue
+            candidates = value + period * np.arange(minimum_turn, maximum_turn + 1)
+            values[index] = candidates[
+                int(np.argmin(np.abs(candidates - reference_values[index])))
+            ]
+        return values
+
     def wrapped_joints(self, q: np.ndarray) -> np.ndarray:
         return (np.asarray(q, dtype=float) + np.pi) % (2.0 * np.pi) - np.pi
 
@@ -309,6 +349,7 @@ class RobotModel:
             ik_target_frame_mm = tcp_target_frame_mm @ np.linalg.inv(self.tcp_from_ik_end_mm)
             ik_target_frame_m = self.frame_mm_to_m(ik_target_frame_mm)
             q, _, _ = self.solve_ik(ik_target_frame_m, seed, cancel_check)
+            q = self.closest_equivalent_joints(q, seed)
             if cancel_check is not None:
                 cancel_check()
             actual_tcp_frame_mm = self.tcp_frame_mm(q)
@@ -394,7 +435,7 @@ class RobotModel:
         )
         if cancel_check is not None:
             cancel_check()
-        q = self.wrapped_joints(solution.q)
+        q = np.asarray(solution.q, dtype=float)
         actual = self.robot.fkine(q, end=IK_END_LINK).A
         position_error = float(np.linalg.norm(actual[:3, 3] - target_frame[:3, 3]))
         rotation_error = self.rotation_error_deg(actual[:3, :3], target_frame[:3, :3])
@@ -829,6 +870,7 @@ class RobotHtmlSimulator:
         mesh_reduction: float = MESH_REDUCTION,
         animation_frames: int = ANIMATION_FRAMES,
         animation_frame_ms: int = ANIMATION_FRAME_MS,
+        home_transition_frames: int = HOME_TRANSITION_FRAMES,
         cancel_check=None,
     ):
         self.robot_model = robot_model
@@ -850,9 +892,33 @@ class RobotHtmlSimulator:
             else []
         )
         self.check_cancelled()
-        self.animation_frames = self.path_frame_count(animation_frames)
-        self.playback_q = self.interpolate_joint_path(self.robot_motion_q, self.animation_frames)
-        self.playback_target_frames = self.interpolate_target_frames(self.target_frames, self.animation_frames)
+        self.process_animation_frames = self.path_frame_count(animation_frames)
+        process_q = self.interpolate_joint_path(
+            self.robot_motion_q,
+            self.process_animation_frames,
+        )
+        process_targets = self.interpolate_target_frames(
+            self.target_frames,
+            self.process_animation_frames,
+        )
+        process_source_indices = self.interpolate_source_indices(
+            len(self.robot_motion_q),
+            self.process_animation_frames,
+        )
+        (
+            self.playback_q,
+            self.playback_target_frames,
+            self.playback_phases,
+            self.playback_process_indices,
+        ) = self.with_home_transitions(
+            process_q,
+            process_targets,
+            process_source_indices,
+            home_transition_frames,
+        )
+        self.animation_frames = (
+            len(self.playback_q) if self.playback_q else self.process_animation_frames
+        )
 
     def check_cancelled(self) -> None:
         if self.cancel_check is not None:
@@ -866,8 +932,10 @@ class RobotHtmlSimulator:
     def interpolate_joint_path(self, q_values: list[np.ndarray], frame_count: int) -> list[np.ndarray]:
         if not q_values:
             return []
-        if len(q_values) == 1 or frame_count <= 1:
+        if frame_count <= 1:
             return [q_values[0].copy()]
+        if len(q_values) == 1:
+            return [q_values[0].copy() for _index in range(frame_count)]
 
         source_positions = np.linspace(0.0, 1.0, len(q_values))
         playback_positions = np.linspace(0.0, 1.0, frame_count)
@@ -880,15 +948,71 @@ class RobotHtmlSimulator:
             lower = upper - 1
             span = source_positions[upper] - source_positions[lower]
             blend = 0.0 if span <= 1e-12 else (position - source_positions[lower]) / span
-            delta = self.robot_model.wrapped_joints(q_array[upper] - q_array[lower])
-            interpolated.append(self.robot_model.wrapped_joints(q_array[lower] + delta * blend))
+            delta = q_array[upper] - q_array[lower]
+            interpolated.append(q_array[lower] + delta * blend)
         return interpolated
+
+    def interpolate_source_indices(self, source_count: int, frame_count: int) -> list[int]:
+        if source_count <= 0 or frame_count <= 0:
+            return []
+        if source_count == 1:
+            return [0] * frame_count
+        return [
+            int(np.clip(np.rint(value), 0, source_count - 1))
+            for value in np.linspace(0.0, source_count - 1, frame_count)
+        ]
+
+    def with_home_transitions(
+        self,
+        process_q: list[np.ndarray],
+        process_targets: list[np.ndarray],
+        process_source_indices: list[int],
+        transition_frames: int,
+    ) -> tuple[list[np.ndarray], list[np.ndarray], list[str], list[int | None]]:
+        if not process_q:
+            return [], [], [], []
+        transition_count = max(1, int(transition_frames))
+        home_q = np.asarray(self.robot_model.home_q, dtype=float).copy()
+        approach_q = [
+            home_q * (1.0 - blend) + process_q[0] * blend
+            for blend in np.linspace(0.0, 1.0, transition_count + 1)[:-1]
+        ]
+        return_q = [
+            process_q[-1] * (1.0 - blend) + home_q * blend
+            for blend in np.linspace(0.0, 1.0, transition_count + 1)[1:]
+        ]
+        approach_targets = [self.robot_model.tcp_frame_mm(q) for q in approach_q]
+        return_targets = [self.robot_model.tcp_frame_mm(q) for q in return_q]
+        phases = (
+            ["home_start"]
+            + ["approach"] * (transition_count - 1)
+            + ["process"] * len(process_q)
+            + ["return"] * (transition_count - 1)
+            + ["home_end"]
+        )
+        process_indices: list[int | None] = (
+            [None] * transition_count
+            + list(process_source_indices)
+            + [None] * transition_count
+        )
+        playback_q = approach_q + list(process_q) + return_q
+        playback_targets = approach_targets + list(process_targets) + return_targets
+        if not (
+            len(playback_q)
+            == len(playback_targets)
+            == len(phases)
+            == len(process_indices)
+        ):
+            raise RuntimeError("Robot playback phases are not aligned.")
+        return playback_q, playback_targets, phases, process_indices
 
     def interpolate_target_frames(self, frames: list[np.ndarray], frame_count: int) -> list[np.ndarray]:
         if not frames:
             return []
-        if len(frames) == 1 or frame_count <= 1:
+        if frame_count <= 1:
             return [frames[0].copy()]
+        if len(frames) == 1:
+            return [frames[0].copy() for _index in range(frame_count)]
 
         source_positions = np.linspace(0.0, 1.0, len(frames))
         playback_positions = np.linspace(0.0, 1.0, frame_count)
@@ -1010,7 +1134,11 @@ class RobotHtmlSimulator:
             )
         )
         self.add_static_path_frame_traces(traces)
-        target_frame = self.target_frames[0] if self.target_frames else self.surface_path.frames[0]
+        target_frame = (
+            self.playback_target_frames[0]
+            if self.playback_target_frames
+            else self.surface_path.frames[0]
+        )
         tcp_frame = self.robot_model.tcp_frame_mm(self.initial_robot_q()) if self.robot_motion_q else target_frame
         traces.append(self.path_marker_trace(target_frame))
         traces.extend(self.axis_traces(tcp_frame, TCP_FRAME_LENGTH_MM, "TCP"))

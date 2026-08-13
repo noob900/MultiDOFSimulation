@@ -218,7 +218,8 @@ class WeldEdgeSelectionTest(unittest.TestCase):
             )
             for pose in local_poses
         ]
-        result = CncRobotSimulation(store).solve(
+        simulation = CncRobotSimulation(store)
+        result = simulation.solve(
             world_poses,
             "metric",
             320.0,
@@ -232,21 +233,56 @@ class WeldEdgeSelectionTest(unittest.TestCase):
             [451.850464, 0.0, -85.514587, 0.0, -24.0, 0.0],
             True,
             3.0,
+            [0.0, -90.0, 90.0, 0.0, 0.0, 240.0],
         )
 
         self.assertEqual(len(result["frames"]), len(local_poses))
+        np.testing.assert_allclose(
+            result["home_joints_deg"],
+            [0.0, -90.0, 90.0, 0.0, 0.0, 240.0],
+            atol=1e-9,
+        )
         self.assertEqual(planned_collision["strategy"], "selected_edge")
         self.assertEqual(result["collision"]["status"], "clear")
         self.assertGreaterEqual(result["collision"]["minimum_tool_clearance_mm"], 3.0)
+        self.assertGreater(
+            result["collision"]["checked_frames"],
+            WORKSTATION_PLAYBACK_FRAMES + 2 * robot_sim.HOME_TRANSITION_FRAMES,
+        )
         self.assertLess(result["metrics"]["max_tcp_error_mm"], 0.01)
         self.assertEqual(
             result["metrics"]["animation_frames"],
-            WORKSTATION_PLAYBACK_FRAMES,
+            WORKSTATION_PLAYBACK_FRAMES + 2 * robot_sim.HOME_TRANSITION_FRAMES,
         )
         self.assertEqual(
             len(result["figure"]["frames"]),
+            WORKSTATION_PLAYBACK_FRAMES + 2 * robot_sim.HOME_TRANSITION_FRAMES,
+        )
+        self.assertEqual(len(result["playback_frames"]), len(result["figure"]["frames"]))
+        self.assertEqual(result["playback_frames"][0]["phase"], "home_start")
+        self.assertEqual(result["playback_frames"][-1]["phase"], "home_end")
+        self.assertFalse(result["playback_frames"][0]["process_active"])
+        self.assertFalse(result["playback_frames"][-1]["process_active"])
+        self.assertEqual(
+            sum(frame["process_active"] for frame in result["playback_frames"]),
             WORKSTATION_PLAYBACK_FRAMES,
         )
+        np.testing.assert_allclose(
+            result["playback_frames"][0]["q_deg"],
+            [0.0, -90.0, 90.0, 0.0, 0.0, 240.0],
+            atol=1e-9,
+        )
+        np.testing.assert_allclose(
+            result["playback_frames"][-1]["q_deg"],
+            [0.0, -90.0, 90.0, 0.0, 0.0, 240.0],
+            atol=1e-9,
+        )
+        playback_q = np.radians(
+            np.asarray([frame["q_deg"] for frame in result["playback_frames"]])
+        )
+        q_limits = np.asarray(simulation.robot_model.robot.qlim)
+        self.assertTrue(np.all(playback_q >= q_limits[0] - 1e-9))
+        self.assertTrue(np.all(playback_q <= q_limits[1] + 1e-9))
 
     def test_ik_candidate_does_not_launch_unbounded_random_searches(self) -> None:
         model = CncRobotSimulation(WorkpieceStore()).robot_model

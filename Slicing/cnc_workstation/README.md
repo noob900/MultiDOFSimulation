@@ -86,6 +86,33 @@ status line reports the current stage and elapsed time. Stop signals both the
 browser and Python worker, and CAD-path and IK requests also have bounded
 deadlines.
 
+## Robot Home Position
+
+**Robot Home Position** defines the KUKA start and return posture directly as
+six joint angles, J1 through J6, in degrees. The default is
+`[0, -90, 90, 0, 0, 0]`. Each value is checked against the corresponding robot
+joint limit before path generation begins. Joint angles are independent of the
+Metric/Imperial length setting, and a custom Home posture is retained when the
+display units change.
+
+Editing Home only marks the previous solution stale; it does not start path
+generation or IK. On the next explicit **Compute**, the selected Home posture
+is sent with the IK request and used as both ends of the complete motion:
+
+```text
+Home -> approach -> machining/welding path -> return -> Home
+```
+
+The timeline and Current Joints tab show the complete motion, including the
+Home and approach/return frames. The Robot Program table remains focused on
+the machining or welding process targets, so approach and return motion cannot
+be mistaken for active cutting or welding. **Stop** returns playback to the
+first Home frame.
+
+CSV export contains explicit `HOME START` and `HOME END` moves around the
+process targets. Project JSON stores `home_joints_deg`, the process-only solved
+frames, the executable Home/process/Home frames, and the dense playback frames.
+
 ## CAD Placement Viewport
 
 The workcell is rendered with a local Three.js CAD viewport instead of the

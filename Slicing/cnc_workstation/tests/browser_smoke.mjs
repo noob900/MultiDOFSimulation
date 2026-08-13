@@ -137,12 +137,22 @@ async function main() {
         const outward = normalizeVector([firstPose[0], firstPose[1], 0]);
         return JSON.stringify({
           robotFrames: state.robotFrames.length,
+          playbackFrames: state.playbackFrames.length,
           animationFrames: state.figureFrameCount,
           traces: document.getElementById('realRobotViewer').data?.length || 0,
           status: document.getElementById('robotStatusText').textContent,
           timelineMax: document.getElementById('timeline').max,
           timelineDisabled: document.getElementById('timeline').disabled,
           programRows: document.querySelectorAll('#programBody tr').length,
+          homeInputs: homeJointInputs.map((input) => Number(input.value)),
+          homeState: state.homeJointsDeg,
+          firstPlayback: state.playbackFrames[0],
+          lastPlayback: state.playbackFrames.at(-1),
+          displayedJoints: Array.from({length: 6}, (_unused, index) =>
+            Number(document.getElementById('joint' + (index + 1)).textContent)
+          ),
+          programPoses: state.metrics?.program_poses,
+          ikPoses: state.metrics?.ik_poses,
           frameOriginRows: document.querySelectorAll('#frameOriginsBody tr').length,
           machiningTool: document.getElementById('realRobotViewer').data
             ?.some((trace) => trace.name === 'machining_tool') || false,
@@ -162,10 +172,20 @@ async function main() {
     const result = JSON.parse(evaluation.result.value);
     if (
       result.robotFrames !== 12 ||
-      result.animationFrames < 12 ||
+      result.playbackFrames !== result.animationFrames ||
+      result.animationFrames <= result.robotFrames ||
       result.timelineDisabled ||
       result.traces < 1 ||
       result.programRows !== 12 ||
+      JSON.stringify(result.homeInputs) !== JSON.stringify([0, -90, 90, 0, 0, 0]) ||
+      JSON.stringify(result.homeState) !== JSON.stringify(result.homeInputs) ||
+      result.firstPlayback?.phase !== 'home_start' ||
+      result.lastPlayback?.phase !== 'home_end' ||
+      JSON.stringify(result.firstPlayback?.q_deg) !== JSON.stringify(result.homeInputs) ||
+      JSON.stringify(result.lastPlayback?.q_deg) !== JSON.stringify(result.homeInputs) ||
+      JSON.stringify(result.displayedJoints) !== JSON.stringify(result.homeInputs) ||
+      result.programPoses !== 12 ||
+      result.ikPoses !== 12 ||
       result.frameOriginRows !== 4 ||
       result.machiningTool !== true ||
       result.weldingTorch !== false ||
@@ -210,6 +230,7 @@ async function main() {
             stopLabel: document.getElementById('stopPath').textContent,
             status: document.getElementById('robotStatusText').textContent,
             disabled: document.getElementById('computeRobot').disabled,
+            homeDisabled: homeJointInputs.every((input) => input.disabled),
             cancelClass: document.getElementById('computeRobot').classList.contains('cancel-compute'),
             ariaBusy: document.getElementById('realRobotViewer').getAttribute('aria-busy')
           };
@@ -266,6 +287,7 @@ async function main() {
       !cancelResult.duringCompute.status.includes('step 1/1') ||
       !cancelResult.duringCompute.status.includes('elapsed') ||
       cancelResult.duringCompute.disabled ||
+      !cancelResult.duringCompute.homeDisabled ||
       !cancelResult.duringCompute.cancelClass ||
       cancelResult.duringCompute.ariaBusy !== 'true' ||
       cancelResult.inFlight ||
@@ -380,13 +402,19 @@ async function main() {
           workpieceFrame: [...state.workpieceFrame],
           tcpFromFlange: [...state.tcpFromFlange],
           firstJoints: [...state.robotFrames[0].q_deg],
-          robotFrameCount: state.robotFrames.length
+          robotFrameCount: state.robotFrames.length,
+          playbackFrameCount: state.playbackFrames.length,
+          homeJointsDeg: [...state.homeJointsDeg],
+          homeInputs: readValues(homeJointInputs)
         };
         window.fetch = (input, options) => {
           const rawUrl = typeof input === 'string' ? input : input.url;
           const pathname = new URL(rawUrl, location.href).pathname;
           if (pathname === '/generate-cad-toolpath') window.__manualComputeRequests.cad += 1;
-          if (pathname === '/solve-robot-ik') window.__manualComputeRequests.ik += 1;
+          if (pathname === '/solve-robot-ik') {
+            window.__manualComputeRequests.ik += 1;
+            window.__manualComputeRequests.homeJoints = JSON.parse(options.body).homeJoints;
+          }
           return window.__manualComputeOriginalFetch(input, options);
         };
       })()`,
@@ -401,7 +429,9 @@ async function main() {
         "document.getElementById('tcpX').value='305';" +
         "document.getElementById('tcpX').dispatchEvent(new Event('input',{bubbles:true}));" +
         "document.getElementById('tcpB').value='-89';" +
-        "document.getElementById('tcpB').dispatchEvent(new Event('change',{bubbles:true}));",
+        "document.getElementById('tcpB').dispatchEvent(new Event('change',{bubbles:true}));" +
+        "document.getElementById('homeJ6').value='200';" +
+        "document.getElementById('homeJ6').dispatchEvent(new Event('input',{bubbles:true}));",
       awaitPromise: true
     });
     await new Promise((resolve) => setTimeout(resolve, 900));
@@ -416,6 +446,9 @@ async function main() {
         tcpFromFlange: state.tcpFromFlange,
         firstJoints: state.robotFrames[0].q_deg,
         robotFrameCount: state.robotFrames.length,
+        playbackFrameCount: state.playbackFrames.length,
+        homeJointsDeg: state.homeJointsDeg,
+        homeInputs: readValues(homeJointInputs),
         workpieceInput: Number(document.getElementById('workpieceX').value),
         tcpInput: Number(document.getElementById('tcpX').value),
         status: document.getElementById('robotStatusText').textContent
@@ -431,10 +464,13 @@ async function main() {
       manualDirty.computeInFlight ||
       manualDirty.workpieceInput !== 960 ||
       manualDirty.tcpInput !== 305 ||
+      manualDirty.homeInputs[5] !== 200 ||
+      JSON.stringify(manualDirty.homeJointsDeg) !== JSON.stringify(manualDirty.snapshot.homeJointsDeg) ||
       JSON.stringify(manualDirty.workpieceFrame) !== JSON.stringify(manualDirty.snapshot.workpieceFrame) ||
       JSON.stringify(manualDirty.tcpFromFlange) !== JSON.stringify(manualDirty.snapshot.tcpFromFlange) ||
       JSON.stringify(manualDirty.firstJoints) !== JSON.stringify(manualDirty.snapshot.firstJoints) ||
       manualDirty.robotFrameCount !== manualDirty.snapshot.robotFrameCount ||
+      manualDirty.playbackFrameCount !== manualDirty.snapshot.playbackFrameCount ||
       !manualDirty.status.includes('Press Compute')
     ) {
       throw new Error(`Pose edits unexpectedly computed a program: ${JSON.stringify(manualDirty)}`);
@@ -451,8 +487,25 @@ async function main() {
             workpieceFrame: state.workpieceFrame,
             tcpFromFlange: state.tcpFromFlange,
             firstJoints: state.robotFrames[0].q_deg,
+            robotFrameCount: state.robotFrames.length,
+            playbackFrameCount: state.playbackFrames.length,
+            homeJointsDeg: state.homeJointsDeg,
+            firstPlayback: state.playbackFrames[0],
+            lastPlayback: state.playbackFrames.at(-1),
+            programPoses: state.metrics?.program_poses,
+            ikPoses: state.metrics?.ik_poses,
             maxTcpError: state.metrics?.max_tcp_error_mm,
-            status: document.getElementById('robotStatusText').textContent
+            status: document.getElementById('robotStatusText').textContent,
+            firstReadout: (() => {
+              goToFrame(0);
+              return Number(document.getElementById('joint6').textContent);
+            })(),
+            lastReadout: (() => {
+              goToFrame(state.figureFrameCount - 1);
+              const value = Number(document.getElementById('joint6').textContent);
+              goToFrame(0);
+              return value;
+            })()
           });
         } finally {
           window.fetch = window.__manualComputeOriginalFetch;
@@ -467,11 +520,23 @@ async function main() {
       manualCompute.computeResult !== true ||
       manualCompute.requests.cad !== 1 ||
       manualCompute.requests.ik !== 1 ||
+      JSON.stringify(manualCompute.requests.homeJoints) !== JSON.stringify([0, -90, 90, 0, 0, 200]) ||
       manualCompute.dirty ||
       Math.abs(manualCompute.workpieceFrame[0] - 960) > 0.001 ||
       Math.abs(manualCompute.workpieceFrame[5] - 2) > 0.001 ||
       Math.abs(manualCompute.tcpFromFlange[0] - 305) > 0.001 ||
       Math.abs(manualCompute.tcpFromFlange[4] + 89) > 0.01 ||
+      manualCompute.robotFrameCount !== manualCompute.snapshot.robotFrameCount ||
+      manualCompute.playbackFrameCount <= manualCompute.robotFrameCount ||
+      JSON.stringify(manualCompute.homeJointsDeg) !== JSON.stringify(manualCompute.requests.homeJoints) ||
+      manualCompute.firstPlayback?.phase !== 'home_start' ||
+      manualCompute.lastPlayback?.phase !== 'home_end' ||
+      Math.abs(manualCompute.firstPlayback?.q_deg?.[5] - 200) > 0.001 ||
+      Math.abs(manualCompute.lastPlayback?.q_deg?.[5] - 200) > 0.001 ||
+      Math.abs(manualCompute.firstReadout - 200) > 0.01 ||
+      Math.abs(manualCompute.lastReadout - 200) > 0.01 ||
+      manualCompute.programPoses !== manualCompute.robotFrameCount ||
+      manualCompute.ikPoses !== manualCompute.robotFrameCount ||
       !manualCompute.firstJoints.some(
         (value, index) => Math.abs(value - manualCompute.snapshot.firstJoints[index]) > 0.1
       ) ||
@@ -753,6 +818,12 @@ async function main() {
         selectedEdgeId: state.selectedWeldEdgeId,
         reverseWeldEdge: state.reverseWeldEdge,
         poses: state.program.length,
+        processFrames: state.robotFrames.length,
+        playbackFrames: state.playbackFrames.length,
+        homeInput: readValues(homeJointInputs),
+        homeJointsDeg: state.homeJointsDeg,
+        firstPlayback: state.playbackFrames[0],
+        lastPlayback: state.playbackFrames.at(-1),
         pathCollisionStatus: state.collisionReport?.status,
         edgeObjects: cadViewer.weldEdgeObjects.length,
         selectedEdgeVisible: cadViewer.weldEdgeObjects.some(
@@ -783,6 +854,14 @@ async function main() {
       weldingResult.selectedEdgeId !== edgePick.edgeId ||
       weldingResult.reverseWeldEdge !== true ||
       weldingResult.poses < 2 ||
+      weldingResult.processFrames !== weldingResult.poses ||
+      weldingResult.playbackFrames <= weldingResult.processFrames ||
+      JSON.stringify(weldingResult.homeInput) !== JSON.stringify([0, -90, 90, 0, 0, 200]) ||
+      JSON.stringify(weldingResult.homeJointsDeg) !== JSON.stringify(weldingResult.homeInput) ||
+      weldingResult.firstPlayback?.phase !== 'home_start' ||
+      weldingResult.lastPlayback?.phase !== 'home_end' ||
+      Math.abs(weldingResult.firstPlayback?.q_deg?.[5] - 200) > 0.001 ||
+      Math.abs(weldingResult.lastPlayback?.q_deg?.[5] - 200) > 0.001 ||
       weldingResult.pathCollisionStatus !== 'clear' ||
       weldingResult.edgeObjects < 1 ||
       weldingResult.selectedEdgeVisible !== true ||
@@ -812,7 +891,8 @@ async function main() {
         bodyClientWidth: document.body.clientWidth,
         modeSelectorVisible: document.getElementById('operationMode').offsetParent !== null,
         workpieceInputVisible: document.getElementById('workpieceFile').offsetParent !== null,
-        tcpInputs: tcpPoseInputs.filter((input) => input.offsetParent !== null).length
+        tcpInputs: tcpPoseInputs.filter((input) => input.offsetParent !== null).length,
+        homeInputs: homeJointInputs.filter((input) => input.offsetParent !== null).length
       })`,
       returnByValue: true
     });
@@ -821,7 +901,8 @@ async function main() {
       mobileResult.bodyScrollWidth !== mobileResult.bodyClientWidth ||
       mobileResult.modeSelectorVisible !== true ||
       mobileResult.workpieceInputVisible !== true ||
-      mobileResult.tcpInputs !== 6
+      mobileResult.tcpInputs !== 6 ||
+      mobileResult.homeInputs !== 6
     ) {
       throw new Error(`Mobile browser smoke test failed: ${JSON.stringify(mobileResult)}`);
     }

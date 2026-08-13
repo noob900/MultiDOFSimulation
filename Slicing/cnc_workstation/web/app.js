@@ -59,6 +59,16 @@ const COMPUTE_STAGE_TIMEOUT_MS = Object.freeze({
   robotIk: 60_000
 });
 
+const DEFAULT_HOME_JOINTS_DEG = Object.freeze([0, -90, 90, 0, 0, 0]);
+const HOME_JOINT_LIMITS_DEG = Object.freeze([
+  [-170, 170],
+  [-190, 45],
+  [-120, 156],
+  [-185, 185],
+  [-120, 120],
+  [-350, 350]
+]);
+
 const state = {
   mode: 'machining',
   unitMode: 'metric',
@@ -76,6 +86,8 @@ const state = {
   collisionReport: null,
   program: [],
   robotFrames: [],
+  playbackFrames: [],
+  homeJointsDeg: null,
   figureFrameCount: 0,
   playIndex: 0,
   playTimer: null,
@@ -166,6 +178,7 @@ const startPoseInputs = poseAxes.map((axis) => byId(`start${axis}`));
 const endPoseInputs = poseAxes.map((axis) => byId(`end${axis}`));
 const workpiecePoseInputs = poseAxes.map((axis) => byId(`workpiece${axis}`));
 const tcpPoseInputs = poseAxes.map((axis) => byId(`tcp${axis}`));
+const homeJointInputs = Array.from({length: 6}, (_unused, index) => byId(`homeJ${index + 1}`));
 const stockSizeInputs = ['X', 'Y', 'Z'].map((axis) => byId(`stockSize${axis}`));
 const simulationInputs = [
   els.material,
@@ -195,6 +208,7 @@ const simulationInputs = [
   els.gasFlow,
   ...startPoseInputs,
   ...endPoseInputs,
+  ...homeJointInputs,
   ...stockSizeInputs
 ];
 
@@ -240,12 +254,16 @@ if (window.CadWorkcellViewer) {
 }
 
 function setUnitMode(mode) {
+  const homeJointsBeforeUnitChange = readHomeJointValues();
   state.unitMode = mode;
   document.querySelectorAll('[data-unit-mode]').forEach((button) => {
     button.classList.toggle('active', button.dataset.unitMode === mode);
   });
   populateMaterials();
   applyDefaults();
+  if (homeJointsBeforeUnitChange) {
+    setInputValues(homeJointInputs, homeJointsBeforeUnitChange);
+  }
   updateUnitLabels();
   updateWeldEdgeUi();
   updateCadUnitControls();
@@ -506,6 +524,7 @@ function applyDefaults() {
   setInputValues(endPoseInputs, preset.endPose);
   setInputValues(workpiecePoseInputs, preset.workpiecePose);
   setInputValues(tcpPoseInputs, state.mode === 'welding' ? preset.weldingTcp : preset.machiningTcp);
+  setInputValues(homeJointInputs, DEFAULT_HOME_JOINTS_DEG);
   setInputValues(stockSizeInputs, preset.stockSize);
   resetWeldingInputs();
   els.showFrames.checked = true;
@@ -984,7 +1003,13 @@ function abcFromRotation(rotation) {
   return [a, b, c].map((value) => value * 180 / Math.PI);
 }
 
-function solvedFrameForAnimationIndex(animationIndex = state.playIndex) {
+function playbackFrameForAnimationIndex(animationIndex = state.playIndex) {
+  if (state.playbackFrames.length) {
+    const playbackIndex = state.figureFrameCount <= 1
+      ? 0
+      : Math.round(animationIndex / (state.figureFrameCount - 1) * (state.playbackFrames.length - 1));
+    return state.playbackFrames[Math.max(0, Math.min(state.playbackFrames.length - 1, playbackIndex))];
+  }
   if (!state.robotFrames.length) {
     return null;
   }
@@ -999,7 +1024,7 @@ function namedFramePose(frame, name) {
 }
 
 function cadViewerContext(animationIndex = state.playIndex) {
-  const frame = solvedFrameForAnimationIndex(animationIndex);
+  const frame = playbackFrameForAnimationIndex(animationIndex);
   return {
     unitMode: state.unitMode,
     workpieceWorldPose: state.workpieceFrame || readValues(workpiecePoseInputs),
@@ -1271,6 +1296,15 @@ async function computeRobotProgram() {
     setRobotStatus('Click Zoom & Pick Edge above the 3D view before computing.', 'warning');
     return false;
   }
+  const homeJoints = readValidHomeJoints();
+  if (!homeJoints) {
+    return false;
+  }
+  const tcpPose = readValues(tcpPoseInputs);
+  if (!tcpPose) {
+    setRobotStatus('Flange-to-TCP pose must contain six valid XYZABC values.', 'error');
+    return false;
+  }
   if (!state.workpieceAssetId && !generateProgram()) {
     return false;
   }
@@ -1318,10 +1352,6 @@ async function computeRobotProgram() {
       COMPUTE_STAGE_TIMEOUT_MS.robotIk
     );
     logMessage(`${state.mode === 'welding' ? 'Welding' : 'Machining'} IK solve started for ${state.program.length} poses.`);
-    const tcpPose = readValues(tcpPoseInputs);
-    if (!tcpPose) {
-      throw new Error('Flange-to-TCP pose must contain six valid XYZABC values.');
-    }
     const {response, payload} = await fetchJsonWithDeadline(
       '/solve-robot-ik',
       {
@@ -1335,6 +1365,7 @@ async function computeRobotProgram() {
           feedRate: activeTravelRate(),
           stock: readStock(),
           tcpPose,
+          homeJoints,
           useProgramOrientation: state.surfaceFollowing,
           weldingClearanceMm: lengthToMm(numericValue(els.weldingClearance))
         })
@@ -1353,9 +1384,13 @@ async function computeRobotProgram() {
     }
 
     state.robotFrames = payload.frames || [];
-    state.figureFrameCount = payload.figure && payload.figure.frames
-      ? payload.figure.frames.length
-      : state.robotFrames.length;
+    state.playbackFrames = payload.playback_frames || [];
+    state.figureFrameCount = state.playbackFrames.length || (
+      payload.figure && payload.figure.frames
+        ? payload.figure.frames.length
+        : state.robotFrames.length
+    );
+    state.homeJointsDeg = payload.home_joints_deg || [...homeJoints];
     state.metrics = payload.metrics || null;
     state.collisionReport = payload.collision || state.collisionReport;
     state.workpieceFrame = payload.workpiece_frame || null;
@@ -1371,6 +1406,7 @@ async function computeRobotProgram() {
         `${state.unitMode === 'metric' ? 'mm' : 'in'} | ` +
         `${formatLengthFromMm(payload.collision.minimum_tool_clearance_mm)} verified clearance`;
     }
+    addHomeToPathSummary();
     renderProgramTable();
     updateFrameReadout(0);
     configureTimeline();
@@ -1378,16 +1414,20 @@ async function computeRobotProgram() {
 
     if (payload.warnings && payload.warnings.length) {
       payload.warnings.forEach((warning) => logMessage(warning, 'warning'));
-      setRobotStatus(`IK completed with ${payload.warnings.length} warning(s). Review Messages.`, 'warning');
+      setRobotStatus(
+        `Program complete with Home start/end and ${payload.warnings.length} warning(s). Review Messages.`,
+        'warning'
+      );
     } else {
       setRobotStatus(
-        `Robot program ready: ${payload.frames.length} IK targets, ${state.figureFrameCount} playback frames.`,
+        `Robot program ready: Home, ${state.robotFrames.length} process targets, then Home; ` +
+          `${state.figureFrameCount} playback frames.`,
         'ready'
       );
       logMessage(`IK solved. Maximum TCP error ${formatNumber(payload.metrics.max_tcp_error_mm, 2)} mm.`);
       if (payload.collision) {
         logMessage(
-          `Collision check clear across ${payload.collision.checked_frames} playback frames; ` +
+          `Collision check clear across ${payload.collision.checked_frames} swept-motion samples; ` +
           `minimum torch clearance ${formatLengthFromMm(payload.collision.minimum_tool_clearance_mm)}.`
         );
       }
@@ -1504,6 +1544,8 @@ async function uploadWorkpiece() {
     markProgramDirty('Workpiece imported. Verify the setup, then press Compute.');
     if (payload.previewFigure) {
       state.robotFrames = [];
+      state.playbackFrames = [];
+      state.homeJointsDeg = null;
       state.figureFrameCount = 0;
       state.playIndex = 0;
       state.metrics = null;
@@ -1653,20 +1695,21 @@ function updateFrameCounter() {
 }
 
 function updateFrameReadout(animationIndex) {
-  if (!state.robotFrames.length) {
+  const frame = playbackFrameForAnimationIndex(animationIndex);
+  if (!frame) {
     setJointValues([]);
+    renderFrameOrigins([]);
     return;
   }
-  const solvedIndex = state.figureFrameCount <= 1
-    ? 0
-    : Math.round(animationIndex / (state.figureFrameCount - 1) * (state.robotFrames.length - 1));
-  const frame = state.robotFrames[Math.max(0, Math.min(state.robotFrames.length - 1, solvedIndex))];
   setJointValues(frame.q_deg || []);
   renderFrameOrigins(frame.frame_origins || []);
+  const solvedIndex = processFrameIndexForPlayback(frame, animationIndex);
   document.querySelectorAll('#programBody tr').forEach((row) => {
-    row.classList.toggle('current', Number(row.dataset.frameIndex) === solvedIndex);
+    row.classList.toggle('current', solvedIndex !== null && Number(row.dataset.frameIndex) === solvedIndex);
   });
-  const currentRow = document.querySelector(`#programBody tr[data-frame-index="${solvedIndex}"]`);
+  const currentRow = solvedIndex === null
+    ? null
+    : document.querySelector(`#programBody tr[data-frame-index="${solvedIndex}"]`);
   if (currentRow && byId('programTab').classList.contains('active')) {
     const tableViewport = byId('programTab');
     const rowTop = currentRow.offsetTop;
@@ -1677,6 +1720,36 @@ function updateFrameReadout(animationIndex) {
       tableViewport.scrollTop = rowBottom - tableViewport.clientHeight;
     }
   }
+}
+
+function processFrameIndexForPlayback(frame, animationIndex) {
+  if (!state.playbackFrames.length) {
+    if (!state.robotFrames.length) {
+      return null;
+    }
+    return state.figureFrameCount <= 1
+      ? 0
+      : Math.round(animationIndex / (state.figureFrameCount - 1) * (state.robotFrames.length - 1));
+  }
+  if (frame.phase !== 'process') {
+    return null;
+  }
+  if (frame.program_index !== undefined && frame.program_index !== null) {
+    const match = state.robotFrames.findIndex(
+      (processFrame) => String(processFrame.program_index) === String(frame.program_index)
+    );
+    if (match >= 0) {
+      return match;
+    }
+  }
+  if (
+    Number.isInteger(frame.process_frame_index) &&
+    frame.process_frame_index >= 0 &&
+    frame.process_frame_index < state.robotFrames.length
+  ) {
+    return frame.process_frame_index;
+  }
+  return null;
 }
 
 function renderFrameOrigins(frameOrigins) {
@@ -1782,6 +1855,12 @@ function markProgramDirty(message = 'Program changed. Press Compute to update IK
   setRobotStatus(message, 'warning');
 }
 
+function addHomeToPathSummary() {
+  if (!els.pathSummary.textContent.includes('Home start/end')) {
+    els.pathSummary.textContent += ' | Home start/end';
+  }
+}
+
 function resetSimulation() {
   state.programRevision += 1;
   const preset = defaults[state.unitMode];
@@ -1795,8 +1874,11 @@ function resetSimulation() {
   setInputValues(endPoseInputs, preset.endPose);
   setInputValues(workpiecePoseInputs, preset.workpiecePose);
   setInputValues(tcpPoseInputs, state.mode === 'welding' ? preset.weldingTcp : preset.machiningTcp);
+  setInputValues(homeJointInputs, DEFAULT_HOME_JOINTS_DEG);
   setInputValues(stockSizeInputs, preset.stockSize);
   state.robotFrames = [];
+  state.playbackFrames = [];
+  state.homeJointsDeg = null;
   state.figureFrameCount = 0;
   state.playIndex = 0;
   state.workpieceFrame = null;
@@ -1932,16 +2014,58 @@ function switchTab(tabName) {
   });
 }
 
+function executableRobotFrames() {
+  const startHome = state.playbackFrames.find((frame) => frame.phase === 'home_start') || null;
+  let endHome = null;
+  for (let index = state.playbackFrames.length - 1; index >= 0; index--) {
+    if (state.playbackFrames[index].phase === 'home_end') {
+      endHome = state.playbackFrames[index];
+      break;
+    }
+  }
+  const homeJoints = state.homeJointsDeg || readHomeJointValues() || [...DEFAULT_HOME_JOINTS_DEG];
+  const homeFrame = (phase, source) => ({
+    ...(source || {}),
+    phase,
+    process_active: false,
+    process_frame_index: null,
+    program_index: null,
+    pose: source?.pose || namedFramePose(source, 'TCP') || ['', '', '', '', '', ''],
+    q_deg: source?.q_deg || [...homeJoints]
+  });
+  return [
+    homeFrame('home_start', startHome),
+    ...state.robotFrames.map((frame, index) => ({
+      ...frame,
+      phase: 'process',
+      process_active: true,
+      process_frame_index: index
+    })),
+    homeFrame('home_end', endHome)
+  ];
+}
+
+function exportProgramPoint(frame) {
+  if (frame.phase === 'home_start') {
+    return 'HOME START';
+  }
+  if (frame.phase === 'home_end') {
+    return 'HOME END';
+  }
+  return frame.program_index;
+}
+
 function exportCsv() {
   if (!state.robotFrames.length || state.dirty) {
     setRobotStatus('Press Compute before exporting the current program.', 'warning');
     return;
   }
-  const header = ['ProgramPoint', ...poseAxes, 'J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
-  const rows = state.robotFrames.map((frame) => [
-    frame.program_index,
-    ...frame.pose,
-    ...frame.q_deg
+  const header = ['MotionPhase', 'ProgramPoint', ...poseAxes, 'J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
+  const rows = executableRobotFrames().map((frame) => [
+    frame.phase,
+    exportProgramPoint(frame),
+    ...(frame.pose || []),
+    ...(frame.q_deg || [])
   ]);
   const csv = [header, ...rows].map((row) => row.map(csvValue).join(',')).join('\r\n');
   downloadFile(`KR10_${state.mode}_program.csv`, csv, 'text/csv');
@@ -1992,8 +2116,11 @@ function exportJson() {
         },
     workpiece: readStock(),
     tcp_from_flange: readValues(tcpPoseInputs),
+    home_joints_deg: state.homeJointsDeg,
     program: state.program,
     solved_robot_frames: state.robotFrames,
+    executable_robot_frames: executableRobotFrames(),
+    playback_frames: state.playbackFrames,
     metrics: state.metrics,
     collision: state.collisionReport
   };
@@ -2013,6 +2140,9 @@ function downloadFile(filename, content, type) {
 }
 
 function csvValue(value) {
+  if (value === null || value === undefined || value === '') {
+    return '""';
+  }
   return Number.isFinite(Number(value)) ? Number(value).toFixed(5) : `"${String(value).replaceAll('"', '""')}"`;
 }
 
@@ -2053,6 +2183,36 @@ function setInputValues(inputs, values) {
 function readValues(inputs) {
   const values = inputs.map(numericValue);
   return values.every(Number.isFinite) ? values : null;
+}
+
+function readHomeJointValues() {
+  const values = homeJointInputs.map((input) => {
+    const rawValue = input.value.trim();
+    return rawValue === '' ? Number.NaN : Number(rawValue);
+  });
+  return values.every(Number.isFinite) ? values : null;
+}
+
+function readValidHomeJoints() {
+  const values = readHomeJointValues();
+  if (!values) {
+    setRobotStatus('Home position must contain six valid joint angles.', 'error');
+    return null;
+  }
+  const invalidIndex = values.findIndex((value, index) => {
+    const [minimum, maximum] = HOME_JOINT_LIMITS_DEG[index];
+    return value < minimum || value > maximum;
+  });
+  if (invalidIndex >= 0) {
+    const [minimum, maximum] = HOME_JOINT_LIMITS_DEG[invalidIndex];
+    setRobotStatus(
+      `Home J${invalidIndex + 1} must be between ${minimum} and ${maximum} degrees.`,
+      'error'
+    );
+    homeJointInputs[invalidIndex].focus();
+    return null;
+  }
+  return values;
 }
 
 function numericValue(input) {
@@ -2247,8 +2407,11 @@ byId('clearMessages').addEventListener('click', () => {
 });
 
 simulationInputs.forEach((input) => {
-  input.addEventListener('input', () => markProgramDirty());
-  input.addEventListener('change', () => markProgramDirty());
+  const dirtyMessage = homeJointInputs.includes(input)
+    ? 'Home position changed. Press Compute to update the complete robot motion.'
+    : undefined;
+  input.addEventListener('input', () => markProgramDirty(dirtyMessage));
+  input.addEventListener('change', () => markProgramDirty(dirtyMessage));
 });
 
 window.addEventListener('resize', () => {

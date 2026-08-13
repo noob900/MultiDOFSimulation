@@ -119,7 +119,10 @@ async function main() {
     await evaluate(
       send,
       "document.getElementById('pathPoints').value='8';" +
-        "document.getElementById('pathPasses').value='2';markProgramDirty();computeRobotProgram()",
+        "document.getElementById('pathPasses').value='2';" +
+        "document.getElementById('homeJ6').value='200';" +
+        "document.getElementById('homeJ6').dispatchEvent(new Event('input',{bubbles:true}));" +
+        'computeRobotProgram()',
       true
     );
 
@@ -163,13 +166,35 @@ async function main() {
         renderCalls: cadViewer.renderer.info.render.calls,
         triangles: cadViewer.renderer.info.render.triangles,
         workpieceRoot: cadViewer.editRoots.workpiece?.position.toArray(),
-        tcpRoot: cadViewer.editRoots.tcp?.position.toArray()
+        tcpRoot: cadViewer.editRoots.tcp?.position.toArray(),
+        homeJoints: state.homeJointsDeg,
+        homeInput: readValues(homeJointInputs),
+        processFrames: state.robotFrames.length,
+        playbackFrames: state.playbackFrames.length,
+        animationFrames: state.figureFrameCount,
+        firstPlayback: state.playbackFrames[0],
+        lastPlayback: state.playbackFrames.at(-1),
+        initialJoint6Readout: Number(document.getElementById('joint6').textContent),
+        programPoses: state.metrics?.program_poses,
+        ikPoses: state.metrics?.ik_poses
       });
     })()`));
 
     assert(visual.canvas[0] > 500 && visual.canvas[1] >= 500, 'CAD canvas has invalid dimensions', visual);
     assert(visual.meshes >= 8 && visual.triangles > 1000, 'Robot meshes did not reach WebGL', visual);
     assert(visual.coloredPixels > 100 && visual.orangePixels > 20, 'Robot is not visibly framed in the canvas', visual);
+    assert(
+      JSON.stringify(visual.homeJoints) === JSON.stringify([0, -90, 90, 0, 0, 200]) &&
+        JSON.stringify(visual.homeInput) === JSON.stringify(visual.homeJoints) &&
+        visual.processFrames === 8 && visual.programPoses === 8 && visual.ikPoses === 8 &&
+        visual.playbackFrames === visual.animationFrames && visual.playbackFrames > visual.processFrames &&
+        visual.firstPlayback.phase === 'home_start' && visual.lastPlayback.phase === 'home_end' &&
+        Math.abs(visual.firstPlayback.q_deg[5] - 200) < 0.001 &&
+        Math.abs(visual.lastPlayback.q_deg[5] - 200) < 0.001 &&
+        Math.abs(visual.initialJoint6Readout - 200) < 0.01,
+      'CAD viewer did not initialize at the exact extended-axis Home position',
+      visual
+    );
 
     const viewerRect = JSON.parse(await evaluate(send, `JSON.stringify((() => {
       const rect = document.getElementById('realRobotViewer').getBoundingClientRect();
@@ -228,14 +253,20 @@ async function main() {
         const rawUrl = typeof input === 'string' ? input : input.url;
         const pathname = new URL(rawUrl, location.href).pathname;
         if (pathname === '/generate-cad-toolpath') window.__manualComputeRequests.cad += 1;
-        if (pathname === '/solve-robot-ik') window.__manualComputeRequests.ik += 1;
+        if (pathname === '/solve-robot-ik') {
+          window.__manualComputeRequests.ik += 1;
+          window.__manualComputeRequests.homeJoints = JSON.parse(options.body).homeJoints;
+        }
         return window.__manualComputeOriginalFetch(input, options);
       };
       return JSON.stringify({
         workpieceFrame: [...state.workpieceFrame],
         tcpFromFlange: [...state.tcpFromFlange],
         firstJoints: [...state.robotFrames[0].q_deg],
-        robotFrameCount: state.robotFrames.length
+        robotFrameCount: state.robotFrames.length,
+        playbackFrameCount: state.playbackFrames.length,
+        homeJointsDeg: [...state.homeJointsDeg],
+        homeInputs: readValues(homeJointInputs)
       });
     })()`));
 
@@ -270,6 +301,9 @@ async function main() {
       workpieceFrame: state.workpieceFrame,
       firstJoints: state.robotFrames[0].q_deg,
       robotFrameCount: state.robotFrames.length,
+      playbackFrameCount: state.playbackFrames.length,
+      homeJointsDeg: state.homeJointsDeg,
+      homeInputs: readValues(homeJointInputs),
       status: document.getElementById('robotStatusText').textContent
     })`));
     assert(
@@ -279,6 +313,9 @@ async function main() {
         JSON.stringify(afterWorkpieceEdit.workpieceFrame) === JSON.stringify(manualBefore.workpieceFrame) &&
         JSON.stringify(afterWorkpieceEdit.firstJoints) === JSON.stringify(manualBefore.firstJoints) &&
         afterWorkpieceEdit.robotFrameCount === manualBefore.robotFrameCount &&
+        afterWorkpieceEdit.playbackFrameCount === manualBefore.playbackFrameCount &&
+        JSON.stringify(afterWorkpieceEdit.homeJointsDeg) === JSON.stringify(manualBefore.homeJointsDeg) &&
+        JSON.stringify(afterWorkpieceEdit.homeInputs) === JSON.stringify(manualBefore.homeInputs) &&
         afterWorkpieceEdit.status.includes('Press Compute'),
       'Workpiece gizmo commit should preview and mark the result stale without computing',
       {manualBefore, afterWorkpieceEdit}
@@ -302,6 +339,9 @@ async function main() {
       tcpFromFlange: state.tcpFromFlange,
       tcpInputs: readValues(tcpPoseInputs),
       firstJoints: state.robotFrames[0].q_deg,
+      playbackFrameCount: state.playbackFrames.length,
+      homeJointsDeg: state.homeJointsDeg,
+      homeInputs: readValues(homeJointInputs),
       status: document.getElementById('robotStatusText').textContent
     })`));
     assert(
@@ -311,6 +351,9 @@ async function main() {
         JSON.stringify(afterTcpEdit.workpieceFrame) === JSON.stringify(manualBefore.workpieceFrame) &&
         JSON.stringify(afterTcpEdit.tcpFromFlange) === JSON.stringify(manualBefore.tcpFromFlange) &&
         JSON.stringify(afterTcpEdit.firstJoints) === JSON.stringify(manualBefore.firstJoints) &&
+        afterTcpEdit.playbackFrameCount === manualBefore.playbackFrameCount &&
+        JSON.stringify(afterTcpEdit.homeJointsDeg) === JSON.stringify(manualBefore.homeJointsDeg) &&
+        JSON.stringify(afterTcpEdit.homeInputs) === JSON.stringify(manualBefore.homeInputs) &&
         afterTcpEdit.status.includes('Press Compute'),
       'TCP gizmo commit should preview and mark the result stale without computing',
       {manualBefore, afterTcpEdit}
@@ -329,6 +372,11 @@ async function main() {
       tcp: state.tcpFromFlange,
       tcpInputs: readValues(tcpPoseInputs),
       joints: state.robotFrames[0].q_deg,
+      processFrameCount: state.robotFrames.length,
+      playbackFrameCount: state.playbackFrames.length,
+      homeJointsDeg: state.homeJointsDeg,
+      firstPlayback: state.playbackFrames[0],
+      lastPlayback: state.playbackFrames.at(-1),
       selected: document.getElementById('editTarget').value,
       attached: cadViewer.transformControls.object?.name,
       status: document.getElementById('robotStatusText').textContent
@@ -338,11 +386,21 @@ async function main() {
       delete window.__manualComputeOriginalFetch;
     })()`);
     assert(
-      placement.requests.cad === 0 && placement.requests.ik === 1,
+      placement.requests.cad === 0 && placement.requests.ik === 1 &&
+        JSON.stringify(placement.requests.homeJoints) === JSON.stringify([0, -90, 90, 0, 0, 200]),
       'One Compute click should perform exactly one IK request after gizmo edits',
       placement
     );
     assert(Math.abs(placement.tcp[4] + 85) < 0.01, 'TCP rotation was not retained', placement);
+    assert(
+      placement.processFrameCount === 8 && placement.playbackFrameCount > placement.processFrameCount &&
+        JSON.stringify(placement.homeJointsDeg) === JSON.stringify(placement.requests.homeJoints) &&
+        placement.firstPlayback.phase === 'home_start' && placement.lastPlayback.phase === 'home_end' &&
+        Math.abs(placement.firstPlayback.q_deg[5] - 200) < 0.001 &&
+        Math.abs(placement.lastPlayback.q_deg[5] - 200) < 0.001,
+      'Gizmo recomputation did not preserve Home or process-only frame counts',
+      placement
+    );
     assert(
       placement.joints.some((value, index) => Math.abs(value - manualBefore.firstJoints[index]) > 0.05),
       'TCP rotation did not produce a new IK solution',
@@ -358,15 +416,27 @@ async function main() {
       const traces = cadViewer.traceObjects.filter((object) =>
         object?.userData.mesh && !['Floor', 'Stock', 'machining_tool'].includes(object.name)
       );
+      goToFrame(0);
+      const first = {
+        phase: state.playbackFrames[state.playIndex].phase,
+        joint6: Number(document.getElementById('joint6').textContent)
+      };
       const before = traces.map((trace) => trace.userData.mesh.geometry.attributes.position.getX(0));
+      goToFrame(state.figureFrameCount - 1);
+      const last = {
+        phase: state.playbackFrames[state.playIndex].phase,
+        joint6: Number(document.getElementById('joint6').textContent)
+      };
       const targetFrame = Math.max(1, Math.floor((state.figureFrameCount - 1) * 0.6));
       goToFrame(targetFrame);
       const after = traces.map((trace) => trace.userData.mesh.geometry.attributes.position.getX(0));
       const maxChange = Math.max(...after.map((value, index) => Math.abs(value - before[index])));
-      return JSON.stringify({maxChange, playIndex: state.playIndex, targetFrame});
+      return JSON.stringify({maxChange, playIndex: state.playIndex, targetFrame, first, last});
     })()`));
     assert(
-      playback.playIndex === playback.targetFrame && playback.maxChange > 0.01,
+      playback.playIndex === playback.targetFrame && playback.maxChange > 0.01 &&
+        playback.first.phase === 'home_start' && playback.last.phase === 'home_end' &&
+        Math.abs(playback.first.joint6 - 200) < 0.01 && Math.abs(playback.last.joint6 - 200) < 0.01,
       'Three.js robot geometry did not animate to the requested frame',
       playback
     );

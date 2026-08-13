@@ -165,13 +165,28 @@ async function main() {
       'uploadWorkpiece', 'computeRobot', 'resetSimulation', 'firstFrame', 'previousFrame',
       'playPath', 'nextFrame', 'lastFrame', 'stopPath', 'timeline', 'playbackSpeed',
       'exportCsv', 'exportJson', 'clearMessages', 'showFrames', 'showToolpath', 'showStock',
-      'editTarget', 'transformSpace', 'transformSnap'
+      'editTarget', 'transformSpace', 'transformSnap',
+      'homeJ1', 'homeJ2', 'homeJ3', 'homeJ4', 'homeJ5', 'homeJ6'
     ];
     const missingControls = await evaluate(
       send,
       `(${JSON.stringify(requiredControls)}).filter((id) => !document.getElementById(id))`
     );
     assert(missingControls.length === 0, 'Required controls are missing', missingControls);
+
+    const initialHome = await jsonEvaluate(send, `({
+      values: homeJointInputs.map((input) => Number(input.value)),
+      limits: homeJointInputs.map((input) => [Number(input.min), Number(input.max)]),
+      stateValue: state.homeJointsDeg
+    })`);
+    assert(
+      JSON.stringify(initialHome.values) === JSON.stringify([0, -90, 90, 0, 0, 0]) &&
+        JSON.stringify(initialHome.limits) === JSON.stringify([
+          [-170, 170], [-190, 45], [-120, 156], [-185, 185], [-120, 120], [-350, 350]
+        ]) && initialHome.stateValue === null,
+      'Home joint controls did not load the documented defaults and limits',
+      initialHome
+    );
 
     const calculator = await jsonEvaluate(send, `(() => {
       const values = {toolDiameter: 10, flutes: 2, cuttingSpeed: 200, chipLoad: 0.05, axialDepth: 4, radialDepth: 2};
@@ -197,18 +212,22 @@ async function main() {
     assert(machiningReset.diameter === 10 && machiningReset.speed === 250, 'Machining Reset failed', machiningReset);
 
     const unitResult = await jsonEvaluate(send, `(() => {
+      byId('homeJ6').value = 200;
+      byId('homeJ6').dispatchEvent(new Event('input', {bubbles: true}));
       document.querySelector('[data-unit-mode="imperial"]').click();
       const imperial = {
         mode: state.unitMode,
         feedUnit: byId('feedUnit').textContent,
-        active: document.querySelector('[data-unit-mode="imperial"]').classList.contains('active')
+        active: document.querySelector('[data-unit-mode="imperial"]').classList.contains('active'),
+        homeJ6: Number(byId('homeJ6').value)
       };
       document.querySelector('[data-unit-mode="metric"]').click();
-      return {imperial, restored: state.unitMode};
+      return {imperial, restored: state.unitMode, restoredHomeJ6: Number(byId('homeJ6').value)};
     })()`);
     assert(
       unitResult.imperial.mode === 'imperial' && unitResult.imperial.feedUnit === 'IPM' &&
-        unitResult.imperial.active && unitResult.restored === 'metric',
+        unitResult.imperial.active && unitResult.imperial.homeJ6 === 200 &&
+        unitResult.restored === 'metric' && unitResult.restoredHomeJ6 === 200,
       'Metric/Imperial controls failed',
       unitResult
     );
@@ -262,6 +281,30 @@ async function main() {
       'Compute Robot Program button did not finish a live IK solve.'
     );
 
+    const initialHomePlayback = await jsonEvaluate(send, `({
+      home: state.homeJointsDeg,
+      processFrames: state.robotFrames.length,
+      playbackFrames: state.playbackFrames.length,
+      animationFrames: state.figureFrameCount,
+      first: state.playbackFrames[0],
+      last: state.playbackFrames.at(-1),
+      metrics: state.metrics
+    })`);
+    assert(
+      JSON.stringify(initialHomePlayback.home) === JSON.stringify([0, -90, 90, 0, 0, 200]) &&
+        initialHomePlayback.processFrames === 8 &&
+        initialHomePlayback.playbackFrames === initialHomePlayback.animationFrames &&
+        initialHomePlayback.playbackFrames > initialHomePlayback.processFrames &&
+        initialHomePlayback.first.phase === 'home_start' &&
+        initialHomePlayback.last.phase === 'home_end' &&
+        Math.abs(initialHomePlayback.first.q_deg[5] - 200) < 0.001 &&
+        Math.abs(initialHomePlayback.last.q_deg[5] - 200) < 0.001 &&
+        initialHomePlayback.metrics.program_poses === 8 &&
+        initialHomePlayback.metrics.ik_poses === 8,
+      'Computed playback did not bracket the eight process poses with exact Home frames',
+      initialHomePlayback
+    );
+
     const beforeManualPose = await jsonEvaluate(send, `(() => {
       window.__manualComputeOriginalFetch = window.fetch;
       window.__manualComputeRequests = {cad: 0, ik: 0};
@@ -269,7 +312,10 @@ async function main() {
         const rawUrl = typeof input === 'string' ? input : input.url;
         const pathname = new URL(rawUrl, location.href).pathname;
         if (pathname === '/generate-cad-toolpath') window.__manualComputeRequests.cad += 1;
-        if (pathname === '/solve-robot-ik') window.__manualComputeRequests.ik += 1;
+        if (pathname === '/solve-robot-ik') {
+          window.__manualComputeRequests.ik += 1;
+          window.__manualComputeRequests.homeJoints = JSON.parse(options.body).homeJoints;
+        }
         return window.__manualComputeOriginalFetch(input, options);
       };
       return {
@@ -278,6 +324,9 @@ async function main() {
         robotFrameCount: state.robotFrames.length,
         workpieceFrame: [...state.workpieceFrame],
         tcpFromFlange: [...state.tcpFromFlange],
+        homeJointsDeg: [...state.homeJointsDeg],
+        homeInputs: readValues(homeJointInputs),
+        playbackFrameCount: state.playbackFrames.length,
         revision: state.programRevision
       };
     })()`);
@@ -292,6 +341,8 @@ async function main() {
       byId('tcpX').dispatchEvent(new Event('input', {bubbles: true}));
       byId('tcpB').value = -88;
       byId('tcpB').dispatchEvent(new Event('change', {bubbles: true}));
+      byId('homeJ1').value = 10;
+      byId('homeJ1').dispatchEvent(new Event('input', {bubbles: true}));
     })()`);
     await new Promise((resolve) => setTimeout(resolve, 900));
     const dirtyPose = await jsonEvaluate(send, `({
@@ -301,6 +352,9 @@ async function main() {
       revision: state.programRevision,
       workpieceFrame: state.workpieceFrame,
       tcpFromFlange: state.tcpFromFlange,
+      homeJointsDeg: state.homeJointsDeg,
+      homeInputs: readValues(homeJointInputs),
+      playbackFrameCount: state.playbackFrames.length,
       firstJoints: state.robotFrames[0].q_deg,
       robotFrameCount: state.robotFrames.length,
       workpieceXInput: Number(byId('workpieceX').value),
@@ -312,10 +366,13 @@ async function main() {
         dirtyPose.dirty && !dirtyPose.computeInFlight &&
         dirtyPose.revision > beforeManualPose.revision &&
         dirtyPose.workpieceXInput === 975 && dirtyPose.tcpXInput === 315 &&
+        dirtyPose.homeInputs[0] === 10 && dirtyPose.homeInputs[5] === 200 &&
+        JSON.stringify(dirtyPose.homeJointsDeg) === JSON.stringify(beforeManualPose.homeJointsDeg) &&
         JSON.stringify(dirtyPose.workpieceFrame) === JSON.stringify(beforeManualPose.workpieceFrame) &&
         JSON.stringify(dirtyPose.tcpFromFlange) === JSON.stringify(beforeManualPose.tcpFromFlange) &&
         JSON.stringify(dirtyPose.firstJoints) === JSON.stringify(beforeManualPose.firstJoints) &&
         dirtyPose.robotFrameCount === beforeManualPose.robotFrameCount &&
+        dirtyPose.playbackFrameCount === beforeManualPose.playbackFrameCount &&
         dirtyPose.status.includes('Press Compute'),
       'Pose edits should only mark the solved program stale',
       {beforeManualPose, dirtyPose}
@@ -334,7 +391,12 @@ async function main() {
         requests: window.__manualComputeRequests,
         workpieceFrame: state.workpieceFrame,
         tcpFromFlange: state.tcpFromFlange,
+        homeJointsDeg: state.homeJointsDeg,
+        playbackFrames: state.playbackFrames,
         firstJoints: state.robotFrames[0].q_deg,
+        robotFrameCount: state.robotFrames.length,
+        programPoses: state.metrics?.program_poses,
+        ikPoses: state.metrics?.ik_poses,
         dirty: state.dirty,
         status: byId('robotStatusText').textContent
       };
@@ -344,6 +406,13 @@ async function main() {
     })()`);
     assert(
       manualPose.requests.cad === 0 && manualPose.requests.ik === 1 && !manualPose.dirty &&
+        JSON.stringify(manualPose.requests.homeJoints) === JSON.stringify([10, -90, 90, 0, 0, 200]) &&
+        JSON.stringify(manualPose.homeJointsDeg) === JSON.stringify(manualPose.requests.homeJoints) &&
+        manualPose.playbackFrames[0].phase === 'home_start' &&
+        manualPose.playbackFrames.at(-1).phase === 'home_end' &&
+        Math.abs(manualPose.playbackFrames[0].q_deg[5] - 200) < 0.001 &&
+        Math.abs(manualPose.playbackFrames.at(-1).q_deg[5] - 200) < 0.001 &&
+        manualPose.robotFrameCount === 8 && manualPose.programPoses === 8 && manualPose.ikPoses === 8 &&
         manualPose.firstJoints.some(
           (value, index) => Math.abs(value - beforeManualPose.firstJoints[index]) > 0.1
         ) &&
@@ -406,6 +475,36 @@ async function main() {
     await evaluate(send, `(() => { byId('playPath').click(); byId('stopPath').click(); })()`);
     await waitForEvaluation(send, '!state.playing && state.playIndex === 0', 'Stop button failed.');
 
+    const homeReadout = await jsonEvaluate(send, `(async () => {
+      await goToFrame(0);
+      const first = {
+        phase: state.playbackFrames[state.playIndex].phase,
+        joints: Array.from({length: 6}, (_unused, index) => Number(byId('joint' + (index + 1)).textContent))
+      };
+      await goToFrame(state.figureFrameCount - 1);
+      const last = {
+        phase: state.playbackFrames[state.playIndex].phase,
+        joints: Array.from({length: 6}, (_unused, index) => Number(byId('joint' + (index + 1)).textContent))
+      };
+      await goToFrame(0);
+      return {
+        first,
+        last,
+        phases: [...new Set(state.playbackFrames.map((frame) => frame.phase))],
+        processRows: document.querySelectorAll('#programBody tr').length
+      };
+    })()`);
+    assert(
+      homeReadout.first.phase === 'home_start' && homeReadout.last.phase === 'home_end' &&
+        JSON.stringify(homeReadout.first.joints) === JSON.stringify([10, -90, 90, 0, 0, 200]) &&
+        JSON.stringify(homeReadout.last.joints) === JSON.stringify(homeReadout.first.joints) &&
+        ['home_start', 'approach', 'process', 'return', 'home_end']
+          .every((phase) => homeReadout.phases.includes(phase)) &&
+        homeReadout.processRows === 8,
+      'Timeline readouts or motion phases did not preserve Home -> process -> Home',
+      homeReadout
+    );
+
     const csvPath = path.join(downloadPath, 'KR10_machining_program.csv');
     const jsonPath = path.join(downloadPath, 'KR10_machining_project.json');
     await evaluate(send, "byId('exportCsv').click()");
@@ -415,10 +514,27 @@ async function main() {
     const csv = fs.readFileSync(csvPath, 'utf8');
     const project = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
     assert(
-      csv.startsWith('"ProgramPoint","X","Y","Z","A","B","C","J1","J2","J3","J4","J5","J6"'),
-      'CSV export content is invalid'
+      csv.startsWith('"MotionPhase","ProgramPoint","X","Y","Z","A","B","C","J1","J2","J3","J4","J5","J6"') &&
+        csv.includes('"home_start","HOME START"') &&
+        csv.includes('"home_end","HOME END"') &&
+        csv.trim().split(/\r?\n/).length === 11,
+      'CSV export did not contain Home, eight process points, then Home'
     );
-    assert(project.mode === 'machining' && project.solved_robot_frames.length === 8, 'JSON export content is invalid');
+    assert(
+      project.mode === 'machining' &&
+        JSON.stringify(project.home_joints_deg) === JSON.stringify([10, -90, 90, 0, 0, 200]) &&
+        project.solved_robot_frames.length === 8 &&
+        project.executable_robot_frames.length === 10 &&
+        project.executable_robot_frames[0].phase === 'home_start' &&
+        project.executable_robot_frames.at(-1).phase === 'home_end' &&
+        project.playback_frames.length === initialHomePlayback.playbackFrames &&
+        project.playback_frames[0].phase === 'home_start' &&
+        project.playback_frames.at(-1).phase === 'home_end' &&
+        Math.abs(project.playback_frames[0].q_deg[5] - 200) < 0.001 &&
+        Math.abs(project.playback_frames.at(-1).q_deg[5] - 200) < 0.001,
+      'JSON export did not preserve process counts and Home playback',
+      project
+    );
 
     for (const [checkboxId, traceKind] of [
       ['showFrames', 'frame'],
@@ -456,6 +572,9 @@ async function main() {
     await evaluate(send, "byId('resetSimulation').click()");
     const reset = await jsonEvaluate(send, `({
       robotFrames: state.robotFrames.length,
+      playbackFrames: state.playbackFrames.length,
+      homeState: state.homeJointsDeg,
+      homeInputs: readValues(homeJointInputs),
       figureFrames: state.figureFrameCount,
       timelineDisabled: byId('timeline').disabled,
       pathPoints: Number(byId('pathPoints').value),
@@ -463,7 +582,9 @@ async function main() {
       placeholder: Boolean(byId('realRobotViewer').querySelector('.viewer-placeholder'))
     })`);
     assert(
-      reset.robotFrames === 0 && reset.figureFrames === 0 && reset.timelineDisabled &&
+      reset.robotFrames === 0 && reset.playbackFrames === 0 && reset.homeState === null &&
+        JSON.stringify(reset.homeInputs) === JSON.stringify([0, -90, 90, 0, 0, 0]) &&
+        reset.figureFrames === 0 && reset.timelineDisabled &&
         reset.pathPoints === 90 && reset.viewerTraces === 0 && reset.placeholder,
       'Reset Simulation left stale state or geometry',
       reset
